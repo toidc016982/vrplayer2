@@ -47,7 +47,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     private var videoCodecCtx: UnsafeMutablePointer<AVCodecContext>?
     private var audioCodecCtx: UnsafeMutablePointer<AVCodecContext>?
     private var swrCtx: OpaquePointer?
-    private var swsCtx: OpaquePointer?
+    private var swsCtx: UnsafeMutablePointer<SwsContext>?
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolWidth: Int = 0
     private var poolHeight: Int = 0
@@ -571,7 +571,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             swsCtx,
             Int32(width), Int32(height), fmt,
             Int32(width), Int32(height), AV_PIX_FMT_NV12,
-            SWS_BILINEAR, nil, nil, nil
+            Int32(SWS_BILINEAR.rawValue), nil, nil, nil
         )
         guard let swsCtx else { return nil }
 
