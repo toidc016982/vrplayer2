@@ -1,0 +1,73 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Test & Build VRPlayer2 (.ipa)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Resolve Swift Package Dependencies
+        run: xcodebuild -resolvePackageDependencies -project VRPlayer2.xcodeproj -scheme VRPlayer2
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available iPhone -j | python3 -c "import sys, json; devs = [d for r in json.load(sys.stdin)['devices'].values() for d in r if d.get('isAvailable')]; print(devs[-1]['udid'])")
+          echo "Using Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project VRPlayer2.xcodeproj \
+            -scheme VRPlayer2 \
+            -destination "platform=iOS Simulator,id=$SIM_UDID"
+
+      - name: Build & Archive Unsigned App
+        run: |
+          xcodebuild archive \
+            -project VRPlayer2.xcodeproj \
+            -scheme VRPlayer2 \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/VRPlayer2.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload output
+          cp -R build/VRPlayer2.xcarchive/Products/Applications/VRPlayer2.app Payload/
+          zip -r -q output/VRPlayer2-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VRPlayer2-unsigned-ipa
+          path: output/VRPlayer2-unsigned.ipa
+          retention-days: 30
+
+      - name: Publish Unsigned IPA to GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "VRPlayer2 Latest Build"
+          body: "Bản build tự động mới nhất từ nhánh `${{ github.ref_name }}` (commit `${{ github.sha }}`). Tải trực tiếp file `VRPlayer2-unsigned.ipa` bên dưới để cài bằng SideStore hoặc Sideloadly."
+          files: output/VRPlayer2-unsigned.ipa
+          make_latest: true

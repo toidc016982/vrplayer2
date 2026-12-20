@@ -1,0 +1,104 @@
+name: VRPlayer2
+options:
+  bundleIdPrefix: com.vrplayer2
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Release
+
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    from: "1.0.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  VRPlayer2:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: VRPlayer2
+        excludes:
+          - Resources/Assets.xcassets
+    resources:
+      - path: VRPlayer2/Resources/Assets.xcassets
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vrplayer2.app
+        INFOPLIST_FILE: VRPlayer2/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    info:
+      path: VRPlayer2/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: VRPlayer2
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        NSMotionUsageDescription: "VRPlayer2 sử dụng cảm biến con quay hồi chuyển để xoay góc nhìn video VR 360° theo chuyển động đầu của bạn."
+        NSPhotoLibraryUsageDescription: "VRPlayer2 cần truy cập thư viện Ảnh để chọn và phát video VR 360° trên thiết bị."
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UILaunchScreen:
+          UIColorName: ""
+          UIImageName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Video
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.movie
+              - public.mpeg-4
+              - com.apple.quicktime-movie
+              - public.avi
+              - org.matroska.mkv
+
+  VRPlayer2Tests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: VRPlayer2Tests
+    dependencies:
+      - target: VRPlayer2
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vrplayer2.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  VRPlayer2:
+    build:
+      targets:
+        VRPlayer2: all
+        VRPlayer2Tests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - VRPlayer2Tests
+    archive:
+      config: Release
