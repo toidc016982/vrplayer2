@@ -1,6 +1,6 @@
 import Foundation
 
-/// Supported equirectangular VR projection layouts matching rPlayer modes.
+/// Supported equirectangular and fisheye VR projection layouts matching rPlayer modes.
 enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
     case mono360 = 0
     case tb360 = 1
@@ -8,28 +8,37 @@ enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
     case sbs180 = 3
     case tb180 = 4
     case mono180 = 5
+    case fisheye180SBS = 6
+    case fisheye190SBS = 7
+    case fisheye200SBS = 8
 
     var id: Int32 { rawValue }
 
     var title: String {
         switch self {
-        case .mono360: return "360° Thường (2D Mono)"
-        case .tb360:   return "360° 3D Trên-Dưới (OU)"
-        case .sbs360:  return "360° 3D Trái-Phải (SBS)"
-        case .sbs180:  return "180° 3D Trái-Phải (VR180)"
-        case .tb180:   return "180° 3D Trên-Dưới (180 OU)"
-        case .mono180: return "180° Thường (2D)"
+        case .mono360:       return "360° Thường (2D Mono)"
+        case .tb360:         return "360° 3D Trên-Dưới (OU)"
+        case .sbs360:        return "360° 3D Trái-Phải (SBS)"
+        case .sbs180:        return "180° 3D Trái-Phải (VR180)"
+        case .tb180:         return "180° 3D Trên-Dưới (180 OU)"
+        case .mono180:       return "180° Thường (2D)"
+        case .fisheye180SBS: return "Fisheye 180° 3D (SBS)"
+        case .fisheye190SBS: return "Fisheye 190° 3D (SBS)"
+        case .fisheye200SBS: return "Fisheye 200° 3D (MKX200)"
         }
     }
 
     var shortBadge: String {
         switch self {
-        case .mono360: return "360° 2D"
-        case .tb360:   return "360° 3D TB"
-        case .sbs360:  return "360° 3D SBS"
-        case .sbs180:  return "VR180 3D"
-        case .tb180:   return "180° 3D TB"
-        case .mono180: return "180° 2D"
+        case .mono360:       return "360° 2D"
+        case .tb360:         return "360° 3D TB"
+        case .sbs360:        return "360° 3D SBS"
+        case .sbs180:        return "VR180 3D"
+        case .tb180:         return "180° 3D TB"
+        case .mono180:       return "180° 2D"
+        case .fisheye180SBS: return "Fish180 3D"
+        case .fisheye190SBS: return "Fish190 3D"
+        case .fisheye200SBS: return "MKX200 3D"
         }
     }
 
@@ -37,24 +46,34 @@ enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
         switch self {
         case .mono360, .mono180:
             return false
-        case .tb360, .sbs360, .sbs180, .tb180:
+        case .tb360, .sbs360, .sbs180, .tb180, .fisheye180SBS, .fisheye190SBS, .fisheye200SBS:
             return true
         }
     }
 
-    /// Infers projection mode from common VR filename tags (e.g., _VR180, _SBS, _TB, _3DH).
-    static func detect(fromFilename filename: String) -> VRProjectionMode {
+    /// Infers projection mode ONLY when the filename has explicit VR/stereo tags; otherwise returns nil for frame auto-detection.
+    static func detect(fromFilename filename: String) -> VRProjectionMode? {
         let lower = filename.lowercased()
         let tokens = CharacterSet.alphanumerics.inverted
         let parts = lower.components(separatedBy: tokens).filter { !$0.isEmpty }
         let joined = " " + parts.joined(separator: " ") + " "
+
+        if joined.contains(" mkx200 ") || lower.contains("mkx200") {
+            return .fisheye200SBS
+        }
+
+        let isFisheye = lower.contains("fisheye") || joined.contains(" rf52 ")
+        if isFisheye {
+            if joined.contains(" 200 ") || lower.contains("200") { return .fisheye200SBS }
+            if joined.contains(" 190 ") || lower.contains("190") { return .fisheye190SBS }
+            return .fisheye180SBS
+        }
 
         let is180 = lower.contains("vr180")
             || lower.contains("180x180")
             || joined.contains(" 180 ")
             || joined.contains(" 180sbs ")
             || joined.contains(" 180tb ")
-            || joined.contains(" mkx200 ")
 
         let isSBS = joined.contains(" sbs ")
             || joined.contains(" lr ")
@@ -81,6 +100,9 @@ enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
 
         if isTB { return .tb360 }
         if isSBS { return .sbs360 }
-        return .mono360
+        if joined.contains(" 360 ") || lower.contains("_360") || lower.contains("-360") {
+            return .mono360
+        }
+        return nil
     }
 }

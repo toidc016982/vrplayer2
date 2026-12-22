@@ -9,6 +9,7 @@ struct VRPlayerView: View {
     @ObservedObject var videoEngine: HybridVRVideoEngine
 
     @Binding var activeHistoryItem: VideoHistoryItem?
+    let autoStereoTrigger: Int
     let startInVRMode: Bool
     let onClose: () -> Void
 
@@ -19,6 +20,7 @@ struct VRPlayerView: View {
 
     @State private var isSeeking: Bool = false
     @State private var seekSliderValue: Double = 0
+    @State private var currentVideoFPS: Int = 0
 
     @State private var countdownRemaining: Int = 0
     @State private var countdownTimer: Timer?
@@ -34,12 +36,28 @@ struct VRPlayerView: View {
                 videoEngine: videoEngine,
                 isStereo: isStereo,
                 opticalSettings: settingsStore.settings,
+                autoStereoTrigger: autoStereoTrigger,
                 onSingleTap: toggleHUD,
                 onDoubleTap: handleDoubleTap,
                 onPinchFOV: handlePinchFOV,
                 onRecenterKey: {
                     motionTracker.recenter(includePitch: true)
                     showToast("Đã đặt lại góc nhìn 3D")
+                },
+                onVideoFPSUpdate: { fps in
+                    currentVideoFPS = fps
+                },
+                onAutoDetectedProjection: { detected in
+                    settingsStore.settings.projection = detected
+                    if let item = activeHistoryItem {
+                        historyStore.updateProgress(
+                            id: item.id,
+                            position: videoEngine.currentTime,
+                            duration: videoEngine.duration,
+                            projection: detected
+                        )
+                    }
+                    showToast("Tự nhận diện: \(detected.shortBadge)")
                 }
             )
             .ignoresSafeArea()
@@ -50,8 +68,15 @@ struct VRPlayerView: View {
                     motionTracker: motionTracker,
                     ipdShift: settingsStore.settings.ipdShift,
                     isPlaying: videoEngine.isPlaying,
+                    duration: videoEngine.duration,
+                    currentTime: videoEngine.currentTime,
                     projectionBadge: settingsStore.settings.projection.shortBadge,
-                    onAction: handleGazeAction
+                    onAction: handleGazeAction,
+                    onSeek: { sec in
+                        videoEngine.seek(to: sec)
+                        updateNowPlaying()
+                        showToast("Tua đến \(formatTime(sec))")
+                    }
                 )
                 .ignoresSafeArea()
             }
@@ -186,7 +211,7 @@ struct VRPlayerView: View {
                     .lineLimit(1)
                     .foregroundColor(.white.opacity(0.9))
                 if videoEngine.hasVideo {
-                    Text(videoEngine.activeBackendName)
+                    Text(currentVideoFPS > 0 ? "\(videoEngine.activeBackendName) • \(currentVideoFPS) fps" : videoEngine.activeBackendName)
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundColor(.cyan.opacity(0.9))
                 }
@@ -195,6 +220,11 @@ struct VRPlayerView: View {
             Spacer()
 
             HStack(spacing: 6) {
+                hudButton(title: settingsStore.settings.projection.shortBadge, icon: "view.3d") {
+                    cycleProjectionMode()
+                    scheduleHUDAutoHide()
+                }
+
                 hudToggleButton(
                     title: "Kính VR",
                     icon: "eyeglasses",
@@ -574,12 +604,18 @@ struct VRPlayerView: View {
             motionTracker.recenter(includePitch: true)
             showToast("Đã đặt lại tâm 3D")
         case .cycleProjection:
-            let all = VRProjectionMode.allCases
-            if let idx = all.firstIndex(of: settingsStore.settings.projection) {
-                let next = all[(idx + 1) % all.count]
-                settingsStore.settings.projection = next
-                showToast("Chiếu: \(next.shortBadge)")
-            }
+            cycleProjectionMode()
+        case .exitLibrary:
+            onClose()
+        }
+    }
+
+    private func cycleProjectionMode() {
+        let all = VRProjectionMode.allCases
+        if let idx = all.firstIndex(of: settingsStore.settings.projection) {
+            let next = all[(idx + 1) % all.count]
+            settingsStore.settings.projection = next
+            showToast("Chiếu: \(next.shortBadge)")
         }
     }
 

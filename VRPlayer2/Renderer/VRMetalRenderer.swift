@@ -21,6 +21,7 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     var isStereo: Bool = false
     var opticalSettings: VROpticalSettings = VROpticalSettings()
     var onVideoFPSUpdate: ((Int) -> Void)?
+    var onAutoDetectedProjection: ((VRProjectionMode) -> Void)?
 
     private var lastYCVTex: CVMetalTexture?
     private var lastChromaCVTex: CVMetalTexture?
@@ -30,6 +31,12 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     private var lastVTexture: MTLTexture?
     private var lastPixelFormatMode: Int32 = 0
     private var lastIsFullRange: Bool = false
+    private var lastColorMatrixMode: Int32 = 0
+    private var lastTexWidth: Int = 0
+    private var lastTexHeight: Int = 0
+
+    private var autoDetectPending: Bool = false
+    private var autoDetectAttempts: Int = 0
 
     private var fpsFrameCount: Int = 0
     private var fpsWindowStart: CFTimeInterval = CACurrentMediaTime()
@@ -122,6 +129,11 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         self.textureCache = cache
     }
 
+    func armAutoStereoDetection() {
+        autoDetectPending = true
+        autoDetectAttempts = 0
+    }
+
     func resetFrameCache() {
         lastYCVTex = nil
         lastChromaCVTex = nil
@@ -131,6 +143,9 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         lastVTexture = nil
         lastPixelFormatMode = 0
         lastIsFullRange = false
+        lastColorMatrixMode = 0
+        lastTexWidth = 0
+        lastTexHeight = 0
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
@@ -141,6 +156,17 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
            orientation != .unknown {
             motionTracker.currentOrientation = orientation
         }
+    }
+
+    private func detectColorMatrixMode(from pixelBuffer: CVPixelBuffer) -> Int32 {
+        if let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
+            let cfStr = attachment as CFTypeRef
+            if CFGetTypeID(cfStr) == CFStringGetTypeID(),
+               CFEqual(cfStr, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
+                return 1
+            }
+        }
+        return 0
     }
 
     func draw(in view: MTKView) {
@@ -161,6 +187,9 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             lastVTexture = nil
             lastPixelFormatMode = 0
             lastIsFullRange = false
+            lastColorMatrixMode = 0
+            lastTexWidth = 0
+            lastTexHeight = 0
         } else if let pixelBuffer = videoEngine?.copyCurrentPixelBuffer(), let cache = textureCache {
             fpsFrameCount += 1
             let now = CACurrentMediaTime()
@@ -172,6 +201,22 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                     DispatchQueue.main.async { onVideoFPSUpdate(measured) }
                 }
             }
+
+            if autoDetectPending {
+                autoDetectAttempts += 1
+                if let detected = AutoStereoDetector.detect(from: pixelBuffer) {
+                    autoDetectPending = false
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onAutoDetectedProjection?(detected)
+                    }
+                } else if autoDetectAttempts >= 30 {
+                    autoDetectPending = false
+                }
+            }
+
+            lastTexWidth = CVPixelBufferGetWidth(pixelBuffer)
+            lastTexHeight = CVPixelBufferGetHeight(pixelBuffer)
+            lastColorMatrixMode = detectColorMatrixMode(from: pixelBuffer)
 
             let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
             if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -238,11 +283,9 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                     lastIsFullRange = (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
                 }
             } else {
-                let width = CVPixelBufferGetWidth(pixelBuffer)
-                let height = CVPixelBufferGetHeight(pixelBuffer)
                 var cvTex: CVMetalTexture?
                 let status = CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, width, height, 0, &cvTex
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, lastTexWidth, lastTexHeight, 0, &cvTex
                 )
                 if status == kCVReturnSuccess, let cvTex, let tex = CVMetalTextureGetTexture(cvTex) {
                     lastYCVTex = cvTex
@@ -263,10 +306,14 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         let activeVTex = (hasActiveVideo && lastPixelFormatMode == 2 ? lastVTexture : nil) ?? fallbackVTexture
         let hasFrame = hasActiveVideo && (lastYTexture != nil)
         let tanHalfFov = tan(opticalSettings.fovDegrees * (.pi / 180.0) * 0.5)
+        let texel = (lastTexWidth > 0 && lastTexHeight > 0)
+            ? simd_float2(1.0 / Float(lastTexWidth), 1.0 / Float(lastTexHeight))
+            : simd_float2(0, 0)
 
         var uniforms = VRUniforms(
             rotMatrix: motionTracker.currentRotationMatrix(),
             resolution: simd_float2(Float(max(1.0, view.drawableSize.width)), Float(max(1.0, view.drawableSize.height))),
+            texelSize: texel,
             tanHalfFov: tanHalfFov,
             distortionK1: opticalSettings.distortionK1,
             distortionK2: opticalSettings.distortionK2,
@@ -274,13 +321,19 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             verticalOffset: opticalSettings.verticalOffset,
             eyeScale: opticalSettings.eyeScale,
             vignetteStrength: opticalSettings.vignetteStrength,
+            stereoConvergence: opticalSettings.stereoConvergence,
+            sharpness: opticalSettings.sharpness,
+            contrast: opticalSettings.contrast,
+            saturation: opticalSettings.saturation,
+            brightness: opticalSettings.brightness,
             isStereo: isStereo ? 1 : 0,
             projectionMode: opticalSettings.projection.rawValue,
             swapEyes: opticalSettings.swapEyes ? 1 : 0,
             hasVideo: hasFrame ? 1 : 0,
             showCenterLine: opticalSettings.showCenterLine ? 1 : 0,
             pixelFormatMode: hasFrame ? lastPixelFormatMode : 0,
-            isFullRange: (hasFrame && lastIsFullRange) ? 1 : 0
+            isFullRange: (hasFrame && lastIsFullRange) ? 1 : 0,
+            colorMatrixMode: hasFrame ? lastColorMatrixMode : 0
         )
 
         encoder.setRenderPipelineState(pipelineState)

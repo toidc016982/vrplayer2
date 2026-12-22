@@ -11,6 +11,7 @@ struct VRPlayer2App: App {
 
     @State private var isPlayerPresented = false
     @State private var activeHistoryItem: VideoHistoryItem?
+    @State private var autoStereoTrigger = 0
     @State private var startInVRMode = false
 
     var body: some Scene {
@@ -23,6 +24,7 @@ struct VRPlayer2App: App {
                         motionTracker: motionTracker,
                         videoEngine: videoEngine,
                         activeHistoryItem: $activeHistoryItem,
+                        autoStereoTrigger: autoStereoTrigger,
                         startInVRMode: startInVRMode,
                         onClose: closePlayer
                     )
@@ -45,8 +47,12 @@ struct VRPlayer2App: App {
 
     private func openVideo(url: URL, autoPlay: Bool) {
         let detected = VRProjectionMode.detect(fromFilename: url.lastPathComponent)
-        settingsStore.settings.projection = detected
-        let item = historyStore.recordOpen(url: url, projection: detected)
+        if let detected {
+            settingsStore.settings.projection = detected
+        } else {
+            autoStereoTrigger += 1
+        }
+        let item = historyStore.recordOpen(url: url, projection: detected ?? settingsStore.settings.projection)
         activeHistoryItem = item
         startInVRMode = false
         videoEngine.load(url: url, startPosition: item.lastPosition, autoPlay: autoPlay)

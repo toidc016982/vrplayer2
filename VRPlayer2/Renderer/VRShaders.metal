@@ -6,6 +6,7 @@ constant float PI = 3.14159265359f;
 struct VRUniforms {
     float3x3 rotMatrix;
     float2 resolution;
+    float2 texelSize;
     float tanHalfFov;
     float distortionK1;
     float distortionK2;
@@ -13,6 +14,11 @@ struct VRUniforms {
     float verticalOffset;
     float eyeScale;
     float vignetteStrength;
+    float stereoConvergence;
+    float sharpness;
+    float contrast;
+    float saturation;
+    float brightness;
     int32_t isStereo;
     int32_t projectionMode;
     int32_t swapEyes;
@@ -20,6 +26,7 @@ struct VRUniforms {
     int32_t showCenterLine;
     int32_t pixelFormatMode;
     int32_t isFullRange;
+    int32_t colorMatrixMode;
 };
 
 struct VertexOut {
@@ -69,6 +76,19 @@ static float4 renderCalibrationGrid(float u, float v, float3 dir, int eye, int i
         col += eyeTint * 0.35f;
     }
     return float4(col, 1.0f);
+}
+
+static float sampleLuma(
+    texture2d<float> videoTex,
+    sampler s,
+    float2 uv,
+    int32_t pixelFormatMode
+) {
+    if (pixelFormatMode == 1 || pixelFormatMode == 2) {
+        return videoTex.sample(s, uv).r;
+    }
+    float3 rgb = videoTex.sample(s, uv).rgb;
+    return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
 fragment float4 vrFragmentShader(
@@ -125,10 +145,13 @@ fragment float4 vrFragmentShader(
     float3 rayCam = normalize(float3(pd.x * u.tanHalfFov, pd.y * u.tanHalfFov, -1.0f));
     float3 dir = normalize(u.rotMatrix * rayCam);
 
+    int effectiveEye = (u.swapEyes == 1) ? (1 - eye) : eye;
+    float convLon = (u.isStereo == 1) ? (effectiveEye == 0 ? -u.stereoConvergence : u.stereoConvergence) : 0.0f;
+
     float lon = atan2(dir.x, -dir.z);
     float lat = asin(clamp(dir.y, -1.0f, 1.0f));
 
-    float uCoord = 0.5f + lon / (2.0f * PI);
+    float uCoord = fract(0.5f + (lon + convLon) / (2.0f * PI));
     float vCoord = 0.5f - lat / PI;
 
     if (u.hasVideo == 0) {
@@ -136,41 +159,92 @@ fragment float4 vrFragmentShader(
         return float4(grid.rgb * vignette, 1.0f);
     }
 
-    int effectiveEye = (u.swapEyes == 1) ? (1 - eye) : eye;
     float2 texUv = float2(uCoord, vCoord);
+    float2 uvMin = float2(0.0f, 0.0f);
+    float2 uvMax = float2(1.0f, 1.0f);
 
     if (u.projectionMode == 1) {
         // 360° 3D Over-Under
-        texUv = float2(uCoord, effectiveEye == 0 ? vCoord * 0.5f : 0.5f + vCoord * 0.5f);
+        float yOff = (effectiveEye == 0) ? 0.0f : 0.5f;
+        texUv = float2(uCoord, yOff + vCoord * 0.5f);
+        uvMin = float2(0.0f, yOff);
+        uvMax = float2(1.0f, yOff + 0.5f);
     } else if (u.projectionMode == 2) {
         // 360° 3D Side-by-Side
-        texUv = float2(effectiveEye == 0 ? uCoord * 0.5f : 0.5f + uCoord * 0.5f, vCoord);
+        float xOff = (effectiveEye == 0) ? 0.0f : 0.5f;
+        texUv = float2(xOff + uCoord * 0.5f, vCoord);
+        uvMin = float2(xOff, 0.0f);
+        uvMax = float2(xOff + 0.5f, 1.0f);
     } else if (u.projectionMode == 3) {
         // 180° 3D Side-by-Side (VR180)
-        float u180 = 0.5f + lon / PI;
+        float u180 = 0.5f + (lon + convLon) / PI;
         if (u180 < 0.0f || u180 > 1.0f) {
             return float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
-        texUv = float2(effectiveEye == 0 ? u180 * 0.5f : 0.5f + u180 * 0.5f, vCoord);
+        float xOff = (effectiveEye == 0) ? 0.0f : 0.5f;
+        texUv = float2(xOff + u180 * 0.5f, vCoord);
+        uvMin = float2(xOff, 0.0f);
+        uvMax = float2(xOff + 0.5f, 1.0f);
     } else if (u.projectionMode == 4) {
         // 180° 3D Over-Under
-        float u180 = 0.5f + lon / PI;
+        float u180 = 0.5f + (lon + convLon) / PI;
         if (u180 < 0.0f || u180 > 1.0f) {
             return float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
-        texUv = float2(u180, effectiveEye == 0 ? vCoord * 0.5f : 0.5f + vCoord * 0.5f);
+        float yOff = (effectiveEye == 0) ? 0.0f : 0.5f;
+        texUv = float2(u180, yOff + vCoord * 0.5f);
+        uvMin = float2(0.0f, yOff);
+        uvMax = float2(1.0f, yOff + 0.5f);
     } else if (u.projectionMode == 5) {
         // 180° 2D Mono
-        float u180 = 0.5f + lon / PI;
+        float u180 = 0.5f + (lon + convLon) / PI;
         if (u180 < 0.0f || u180 > 1.0f) {
             return float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         texUv = float2(u180, vCoord);
+    } else if (u.projectionMode == 6 || u.projectionMode == 7 || u.projectionMode == 8) {
+        // Fisheye 180° / 190° / 200° (MKX200) 3D Side-by-Side
+        float c = cos(convLon);
+        float s = sin(convLon);
+        float3 dirConv = float3(dir.x * c - dir.z * s, dir.y, dir.x * s + dir.z * c);
+        float halfFovDeg = (u.projectionMode == 6) ? 90.0f : ((u.projectionMode == 7) ? 95.0f : 100.0f);
+        float halfFovRad = halfFovDeg * (PI / 180.0f);
+        float theta = acos(clamp(-dirConv.z, -1.0f, 1.0f));
+        if (theta > halfFovRad) {
+            return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        float r = (theta / halfFovRad) * 0.5f;
+        float phi = atan2(dirConv.y, dirConv.x);
+        float fu = 0.5f + r * cos(phi);
+        float fv = 0.5f - r * sin(phi);
+        float xOff = (effectiveEye == 0) ? 0.0f : 0.5f;
+        texUv = float2(xOff + fu * 0.5f, fv);
+        uvMin = float2(xOff, 0.0f);
+        uvMax = float2(xOff + 0.5f, 1.0f);
+    }
+
+    // Luma-only Contrast Adaptive Sharpening (CAS) delta clamped inside active eye UV bounds.
+    float sharpenDelta = 0.0f;
+    if (u.sharpness > 0.01f && u.texelSize.x > 0.0f) {
+        float2 dx = float2(u.texelSize.x, 0.0f);
+        float2 dy = float2(0.0f, u.texelSize.y);
+        float lc = sampleLuma(videoTex, texSampler, texUv, u.pixelFormatMode);
+        float ll = sampleLuma(videoTex, texSampler, clamp(texUv - dx, uvMin, uvMax), u.pixelFormatMode);
+        float lr = sampleLuma(videoTex, texSampler, clamp(texUv + dx, uvMin, uvMax), u.pixelFormatMode);
+        float lt = sampleLuma(videoTex, texSampler, clamp(texUv - dy, uvMin, uvMax), u.pixelFormatMode);
+        float lb = sampleLuma(videoTex, texSampler, clamp(texUv + dy, uvMin, uvMax), u.pixelFormatMode);
+
+        float mn = min(lc, min(min(ll, lr), min(lt, lb)));
+        float mx = max(lc, max(max(ll, lr), max(lt, lb)));
+        float amp = clamp(min(mn, 1.0f - mx) / max(mx, 0.001f), 0.0f, 1.0f);
+        float w = sqrt(amp) * (-0.18f * u.sharpness);
+        float avgN = 0.25f * (ll + lr + lt + lb);
+        sharpenDelta = (lc - avgN) * (-w * 4.0f);
     }
 
     float3 rgb;
     if (u.pixelFormatMode == 1 || u.pixelFormatMode == 2) {
-        float y = videoTex.sample(texSampler, texUv).r;
+        float y = clamp(videoTex.sample(texSampler, texUv).r + sharpenDelta, 0.0f, 1.0f);
         float cb;
         float cr;
         if (u.pixelFormatMode == 1) {
@@ -181,19 +255,43 @@ fragment float4 vrFragmentShader(
             cb = chromaTex.sample(texSampler, texUv).r - 0.5f;
             cr = chromaVTex.sample(texSampler, texUv).r - 0.5f;
         }
-        if (u.isFullRange == 1) {
-            rgb.r = y + 1.5748f * cr;
-            rgb.g = y - 0.1873f * cb - 0.4681f * cr;
-            rgb.b = y + 1.8556f * cb;
+
+        if (u.colorMatrixMode == 1) {
+            // ITU-R BT.601
+            if (u.isFullRange == 1) {
+                rgb.r = y + 1.402000f * cr;
+                rgb.g = y - 0.344136f * cb - 0.714136f * cr;
+                rgb.b = y + 1.772000f * cb;
+            } else {
+                float yv = 1.164384f * (y - 16.0f / 255.0f);
+                rgb.r = yv + 1.596027f * cr;
+                rgb.g = yv - 0.391762f * cb - 0.812968f * cr;
+                rgb.b = yv + 2.017232f * cb;
+            }
         } else {
-            float yv = 1.164384f * (y - 16.0f / 255.0f);
-            rgb.r = yv + 1.792741f * cr;
-            rgb.g = yv - 0.213249f * cb - 0.532909f * cr;
-            rgb.b = yv + 2.112402f * cb;
+            // ITU-R BT.709
+            if (u.isFullRange == 1) {
+                rgb.r = y + 1.574800f * cr;
+                rgb.g = y - 0.187324f * cb - 0.468124f * cr;
+                rgb.b = y + 1.855600f * cb;
+            } else {
+                float yv = 1.164384f * (y - 16.0f / 255.0f);
+                rgb.r = yv + 1.792741f * cr;
+                rgb.g = yv - 0.213249f * cb - 0.532909f * cr;
+                rgb.b = yv + 2.112402f * cb;
+            }
         }
         rgb = clamp(rgb, 0.0f, 1.0f);
     } else {
-        rgb = videoTex.sample(texSampler, texUv).rgb;
+        rgb = videoTex.sample(texSampler, texUv).rgb + sharpenDelta;
+        rgb = clamp(rgb, 0.0f, 1.0f);
     }
+
+    // Contrast, Brightness, and Saturation adjustments
+    rgb = (rgb - 0.5f) * u.contrast + 0.5f + u.brightness;
+    float lum = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    rgb = mix(float3(lum), rgb, u.saturation);
+    rgb = clamp(rgb, 0.0f, 1.0f);
+
     return float4(rgb * vignette, 1.0f);
 }

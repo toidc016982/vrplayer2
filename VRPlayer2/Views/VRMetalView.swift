@@ -33,10 +33,13 @@ struct VRMetalView: UIViewRepresentable {
     let videoEngine: HybridVRVideoEngine
     let isStereo: Bool
     let opticalSettings: VROpticalSettings
+    let autoStereoTrigger: Int
     let onSingleTap: () -> Void
     let onDoubleTap: () -> Void
     let onPinchFOV: (Float) -> Void
     let onRecenterKey: () -> Void
+    let onVideoFPSUpdate: (Int) -> Void
+    let onAutoDetectedProjection: (VRProjectionMode) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -70,6 +73,14 @@ struct VRMetalView: UIViewRepresentable {
         )
         renderer?.isStereo = isStereo
         renderer?.opticalSettings = opticalSettings
+        renderer?.onVideoFPSUpdate = onVideoFPSUpdate
+        renderer?.onAutoDetectedProjection = onAutoDetectedProjection
+        if autoStereoTrigger != context.coordinator.lastAutoStereoTrigger {
+            context.coordinator.lastAutoStereoTrigger = autoStereoTrigger
+            if autoStereoTrigger > 0 {
+                renderer?.armAutoStereoDetection()
+            }
+        }
         context.coordinator.renderer = renderer
         mtkView.delegate = renderer
 
@@ -103,6 +114,14 @@ struct VRMetalView: UIViewRepresentable {
         context.coordinator.onPinchFOV = onPinchFOV
         context.coordinator.renderer?.isStereo = isStereo
         context.coordinator.renderer?.opticalSettings = opticalSettings
+        context.coordinator.renderer?.onVideoFPSUpdate = onVideoFPSUpdate
+        context.coordinator.renderer?.onAutoDetectedProjection = onAutoDetectedProjection
+        if autoStereoTrigger != context.coordinator.lastAutoStereoTrigger {
+            context.coordinator.lastAutoStereoTrigger = autoStereoTrigger
+            if autoStereoTrigger > 0 {
+                context.coordinator.renderer?.armAutoStereoDetection()
+            }
+        }
 
         uiView.onRecenter = onRecenterKey
 
@@ -123,6 +142,7 @@ struct VRMetalView: UIViewRepresentable {
 
         private var lastPanPoint: CGPoint = .zero
         private var currentSensitivity: Float = 1.0
+        var lastAutoStereoTrigger: Int = 0
 
         init(
             motionTracker: MotionTracker,

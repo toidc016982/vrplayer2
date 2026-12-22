@@ -514,19 +514,28 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             hasSyncAnchor = true
         } else {
             let expectedHostTime = syncBaseHostTime + (ptsSeconds - syncBasePTS) / rate
-            let delay = expectedHostTime - now
-            if delay > 0.002 && delay < 0.5 {
-                Thread.sleep(forTimeInterval: delay)
-            } else if delay < -0.40 {
+            let late = now - expectedHostTime
+            if late > 0.40 {
                 syncBasePTS = ptsSeconds
-                syncBaseHostTime = CFAbsoluteTimeGetCurrent()
-            } else if delay < -0.12 {
+                syncBaseHostTime = now
+            } else if late > 0.12 {
                 // Skip rendering frame when software decode falls behind so A/V stays responsive.
                 return
             }
         }
 
-        if let pb = makePixelBuffer(from: frame) {
+        // Convert/extract CVPixelBuffer before sleeping so conversion time is hidden in the frame interval.
+        let pb = makePixelBuffer(from: frame)
+
+        if hasSyncAnchor {
+            let expectedHostTime = syncBaseHostTime + (ptsSeconds - syncBasePTS) / rate
+            let delay = expectedHostTime - CFAbsoluteTimeGetCurrent()
+            if delay > 0.002 && delay < 0.5 {
+                Thread.sleep(forTimeInterval: delay)
+            }
+        }
+
+        if let pb {
             bufferLock.lock()
             latestPixelBuffer = pb
             hasNewBuffer = true

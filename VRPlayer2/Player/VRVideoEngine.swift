@@ -90,7 +90,7 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
 
         configureAudioSession()
 
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
 
         let attrs: [String: Any] = [

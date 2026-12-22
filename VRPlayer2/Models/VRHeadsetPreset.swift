@@ -37,8 +37,20 @@ struct VRHeadsetPreset: Identifiable, Equatable {
             verticalOffset: 0.0,
             distortionK1: 0.18,
             distortionK2: 0.07,
-            fovDegrees: 90,
+            fovDegrees: 84,
             vignetteStrength: 0.15
+        ),
+        VRHeadsetPreset(
+            id: "promax67",
+            name: "iPhone Pro Max 6.7\"",
+            subtitle: "Tự căn tâm mắt 63mm, nét tâm kính",
+            eyeScale: 0.88,
+            ipdShift: 0.16,
+            verticalOffset: 0.0,
+            distortionK1: 0.14,
+            distortionK2: 0.05,
+            fovDegrees: 82,
+            vignetteStrength: 0.10
         ),
         VRHeadsetPreset(
             id: "vrbox2",

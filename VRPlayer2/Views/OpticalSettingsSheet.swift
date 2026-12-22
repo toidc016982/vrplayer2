@@ -83,6 +83,25 @@ struct OpticalSettingsSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
+                    Button {
+                        settingsStore.applyAutoIPDCalibration()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "viewfinder")
+                            Text("Tự căn IPD cho iPhone này (63mm)")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(Color.cyan.opacity(0.22))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color.cyan.opacity(0.6), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .foregroundColor(.cyan)
+                    }
+
                     // Sliders with fine -/+ buttons
                     OpticalSliderRow(
                         title: "Thu phóng khung mắt (Zoom)",
@@ -146,6 +165,52 @@ struct OpticalSettingsSheet: View {
                         value: $settingsStore.settings.touchSensitivity,
                         range: 0.30...2.50,
                         step: 0.10
+                    )
+
+                    Divider().background(Color.white.opacity(0.16))
+
+                    Text("Hình ảnh & Chiều sâu 3D")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.cyan)
+
+                    OpticalSliderRow(
+                        title: "Làm nét GPU (CAS)",
+                        valueText: String(format: "%.0f%%", settingsStore.settings.sharpness * 100),
+                        value: $settingsStore.settings.sharpness,
+                        range: 0.00...1.00,
+                        step: 0.05
+                    )
+
+                    OpticalSliderRow(
+                        title: "Độ sâu 3D (Hội tụ)",
+                        valueText: String(format: "%+.3f", settingsStore.settings.stereoConvergence),
+                        value: $settingsStore.settings.stereoConvergence,
+                        range: -0.08...0.08,
+                        step: 0.005
+                    )
+
+                    OpticalSliderRow(
+                        title: "Độ tương phản",
+                        valueText: String(format: "%.2fx", settingsStore.settings.contrast),
+                        value: $settingsStore.settings.contrast,
+                        range: 0.70...1.40,
+                        step: 0.02
+                    )
+
+                    OpticalSliderRow(
+                        title: "Độ bão hòa màu",
+                        valueText: String(format: "%.2fx", settingsStore.settings.saturation),
+                        value: $settingsStore.settings.saturation,
+                        range: 0.50...1.50,
+                        step: 0.02
+                    )
+
+                    OpticalSliderRow(
+                        title: "Độ sáng",
+                        valueText: String(format: "%+.2f", settingsStore.settings.brightness),
+                        value: $settingsStore.settings.brightness,
+                        range: -0.25...0.25,
+                        step: 0.02
                     )
 
                     // Toggles
