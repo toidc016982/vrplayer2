@@ -57,9 +57,12 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
     private var videoOutput: AVPlayerItemVideoOutput?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failedEndObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
     private var rateObserver: NSKeyValueObservation?
+    private var sizeObserver: NSKeyValueObservation?
     private var activeSecurityURL: URL?
+    private var hasDeliveredFirstFrame: Bool = false
 
     override init() {
         super.init()
@@ -101,10 +104,23 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.actionAtItemEnd = .none
         avPlayer.isMuted = isMuted
+        if url.isFileURL {
+            avPlayer.automaticallyWaitsToMinimizeStalling = false
+        }
 
         self.player = avPlayer
         self.videoOutput = output
+        self.hasDeliveredFirstFrame = false
         self.hasVideo = true
+
+        sizeObserver = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] observedItem, _ in
+            let size = observedItem.presentationSize
+            if size.width > 0 && size.height > 0 {
+                DispatchQueue.main.async {
+                    self?.videoResolution = size
+                }
+            }
+        }
 
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             DispatchQueue.main.async {
@@ -118,9 +134,15 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
                     let size = observedItem.presentationSize
                     if size.width > 0 && size.height > 0 {
                         self.videoResolution = size
-                    } else if let onFailed = self.onFailedToLoad {
-                        onFailed(url, "AVFoundation không giải mã được track hình ảnh")
-                        return
+                    } else {
+                        Task {
+                            let tracks = try? await asset.loadTracks(withMediaType: .video)
+                            if (tracks?.isEmpty ?? true) {
+                                await MainActor.run {
+                                    self.onFailedToLoad?(url, "AVFoundation không tìm thấy track hình ảnh hợp lệ")
+                                }
+                            }
+                        }
                     }
                     if startPosition > 1 && dur.isFinite && startPosition < dur - 1 {
                         self.seek(to: startPosition)
@@ -139,6 +161,22 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
                 default:
                     break
                 }
+            }
+        }
+
+        failedEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            let detail = err?.localizedDescription ?? "AVFoundation dừng phát giữa chừng"
+            if let onFailed = self.onFailedToLoad {
+                onFailed(url, detail)
+            } else {
+                self.errorMessage = "Lỗi phát \"\(self.currentTitle)\": \(detail)"
+                self.isPlaying = false
             }
         }
 
@@ -186,10 +224,18 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
         }
         endObserver = nil
 
+        if let failedEndObserver {
+            NotificationCenter.default.removeObserver(failedEndObserver)
+        }
+        failedEndObserver = nil
+
         statusObserver?.invalidate()
         statusObserver = nil
         rateObserver?.invalidate()
         rateObserver = nil
+        sizeObserver?.invalidate()
+        sizeObserver = nil
+        hasDeliveredFirstFrame = false
 
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -254,9 +300,16 @@ final class AVFoundationVideoEngine: NSObject, ObservableObject, VRVideoEnginePr
         guard let output = videoOutput else { return nil }
         let hostTime = CACurrentMediaTime()
         let itemTime = output.itemTime(forHostTime: hostTime)
-        guard itemTime.isValid, itemTime.isNumeric else { return nil }
-        if output.hasNewPixelBuffer(forItemTime: itemTime) {
+        if itemTime.isValid, itemTime.isNumeric, output.hasNewPixelBuffer(forItemTime: itemTime) {
+            hasDeliveredFirstFrame = true
             return output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
+        }
+        if !hasDeliveredFirstFrame, let item = player?.currentItem, item.status == .readyToPlay {
+            let cur = item.currentTime()
+            if cur.isValid, cur.isNumeric, output.hasNewPixelBuffer(forItemTime: cur) {
+                hasDeliveredFirstFrame = true
+                return output.copyPixelBuffer(forItemTime: cur, itemTimeForDisplay: nil)
+            }
         }
         return nil
     }
@@ -380,6 +433,10 @@ final class HybridVRVideoEngine: ObservableObject, VRVideoEngineProtocol {
         ffmpegEngine.$errorMessage.sink { [weak self] val in
             guard let self, self.usingFFmpeg else { return }
             self.errorMessage = val
+        }.store(in: &cancellables)
+        ffmpegEngine.$activeBackendName.sink { [weak self] val in
+            guard let self, self.usingFFmpeg else { return }
+            self.activeBackendName = val
         }.store(in: &cancellables)
         #endif
     }

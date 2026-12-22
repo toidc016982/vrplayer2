@@ -6,7 +6,7 @@ constant float PI = 3.14159265359f;
 struct VRUniforms {
     float3x3 rotMatrix;
     float2 resolution;
-    float fovRadians;
+    float tanHalfFov;
     float distortionK1;
     float distortionK2;
     float ipdShift;
@@ -18,7 +18,7 @@ struct VRUniforms {
     int32_t swapEyes;
     int32_t hasVideo;
     int32_t showCenterLine;
-    int32_t isNV12;
+    int32_t pixelFormatMode;
     int32_t isFullRange;
 };
 
@@ -75,7 +75,8 @@ fragment float4 vrFragmentShader(
     VertexOut in [[stage_in]],
     constant VRUniforms& u [[buffer(0)]],
     texture2d<float> videoTex [[texture(0)]],
-    texture2d<float> chromaTex [[texture(1)]]
+    texture2d<float> chromaTex [[texture(1)]],
+    texture2d<float> chromaVTex [[texture(2)]]
 ) {
     constexpr sampler texSampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
@@ -121,8 +122,7 @@ fragment float4 vrFragmentShader(
         }
     }
 
-    float tanHalfFov = tan(u.fovRadians * 0.5f);
-    float3 rayCam = normalize(float3(pd.x * tanHalfFov, pd.y * tanHalfFov, -1.0f));
+    float3 rayCam = normalize(float3(pd.x * u.tanHalfFov, pd.y * u.tanHalfFov, -1.0f));
     float3 dir = normalize(u.rotMatrix * rayCam);
 
     float lon = atan2(dir.x, -dir.z);
@@ -169,11 +169,18 @@ fragment float4 vrFragmentShader(
     }
 
     float3 rgb;
-    if (u.isNV12 == 1) {
+    if (u.pixelFormatMode == 1 || u.pixelFormatMode == 2) {
         float y = videoTex.sample(texSampler, texUv).r;
-        float2 cbcr = chromaTex.sample(texSampler, texUv).rg;
-        float cb = cbcr.x - 0.5f;
-        float cr = cbcr.y - 0.5f;
+        float cb;
+        float cr;
+        if (u.pixelFormatMode == 1) {
+            float2 cbcr = chromaTex.sample(texSampler, texUv).rg;
+            cb = cbcr.x - 0.5f;
+            cr = cbcr.y - 0.5f;
+        } else {
+            cb = chromaTex.sample(texSampler, texUv).r - 0.5f;
+            cr = chromaVTex.sample(texSampler, texUv).r - 0.5f;
+        }
         if (u.isFullRange == 1) {
             rgb.r = y + 1.5748f * cr;
             rgb.g = y - 0.1873f * cb - 0.4681f * cr;

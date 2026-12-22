@@ -2,9 +2,10 @@ import CoreVideo
 import Foundation
 import Metal
 import MetalKit
+import QuartzCore
 import simd
 
-/// Zero-copy Metal renderer converting NV12/BGRA CVPixelBuffer frames into spherical/VR dual-eye output.
+/// Zero-copy Metal renderer converting NV12 / YUV420P / BGRA CVPixelBuffer frames into spherical/VR output.
 final class VRMetalRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -12,19 +13,26 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     private var textureCache: CVMetalTextureCache?
     private let fallbackYTexture: MTLTexture
     private let fallbackChromaTexture: MTLTexture
+    private let fallbackVTexture: MTLTexture
 
     private let motionTracker: MotionTracker
     private weak var videoEngine: (any VRVideoEngineProtocol)?
 
     var isStereo: Bool = false
     var opticalSettings: VROpticalSettings = VROpticalSettings()
+    var onVideoFPSUpdate: ((Int) -> Void)?
 
     private var lastYCVTex: CVMetalTexture?
     private var lastChromaCVTex: CVMetalTexture?
+    private var lastVCVTex: CVMetalTexture?
     private var lastYTexture: MTLTexture?
     private var lastChromaTexture: MTLTexture?
-    private var lastIsNV12: Bool = false
+    private var lastVTexture: MTLTexture?
+    private var lastPixelFormatMode: Int32 = 0
     private var lastIsFullRange: Bool = false
+
+    private var fpsFrameCount: Int = 0
+    private var fpsWindowStart: CFTimeInterval = CACurrentMediaTime()
 
     init?(mtkView: MTKView, motionTracker: MotionTracker, videoEngine: any VRVideoEngineProtocol) {
         guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
@@ -80,11 +88,30 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             bytesPerRow: 2
         )
 
+        let vDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        vDesc.usage = [.shaderRead]
+        guard let fallbackV = device.makeTexture(descriptor: vDesc) else {
+            return nil
+        }
+        var neutralV: [UInt8] = [128]
+        fallbackV.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &neutralV,
+            bytesPerRow: 1
+        )
+
         self.device = device
         self.commandQueue = commandQueue
         self.pipelineState = pipeline
         self.fallbackYTexture = fallbackY
         self.fallbackChromaTexture = fallbackChroma
+        self.fallbackVTexture = fallbackV
         self.motionTracker = motionTracker
         self.videoEngine = videoEngine
 
@@ -98,9 +125,11 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     func resetFrameCache() {
         lastYCVTex = nil
         lastChromaCVTex = nil
+        lastVCVTex = nil
         lastYTexture = nil
         lastChromaTexture = nil
-        lastIsNV12 = false
+        lastVTexture = nil
+        lastPixelFormatMode = 0
         lastIsFullRange = false
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
@@ -115,11 +144,6 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        if let orientation = view.window?.windowScene?.interfaceOrientation,
-           orientation != .unknown {
-            motionTracker.currentOrientation = orientation
-        }
-
         guard let drawable = view.currentDrawable,
               let renderPass = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -131,11 +155,24 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         if !hasActiveVideo {
             lastYCVTex = nil
             lastChromaCVTex = nil
+            lastVCVTex = nil
             lastYTexture = nil
             lastChromaTexture = nil
-            lastIsNV12 = false
+            lastVTexture = nil
+            lastPixelFormatMode = 0
             lastIsFullRange = false
         } else if let pixelBuffer = videoEngine?.copyCurrentPixelBuffer(), let cache = textureCache {
+            fpsFrameCount += 1
+            let now = CACurrentMediaTime()
+            if now - fpsWindowStart >= 1.0 {
+                let measured = Int(round(Double(fpsFrameCount) / (now - fpsWindowStart)))
+                fpsFrameCount = 0
+                fpsWindowStart = now
+                if let onVideoFPSUpdate {
+                    DispatchQueue.main.async { onVideoFPSUpdate(measured) }
+                }
+            }
+
             let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
             if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
@@ -158,10 +195,47 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                    let cTex = CVMetalTextureGetTexture(cCV) {
                     lastYCVTex = yCV
                     lastChromaCVTex = cCV
+                    lastVCVTex = nil
                     lastYTexture = yTex
                     lastChromaTexture = cTex
-                    lastIsNV12 = true
+                    lastVTexture = nil
+                    lastPixelFormatMode = 1
                     lastIsFullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                }
+            } else if fmt == kCVPixelFormatType_420YpCbCr8Planar ||
+                      fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange {
+                let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+                let yH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+                let uW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+                let uH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+                let vW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 2)
+                let vH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 2)
+
+                var yCV: CVMetalTexture?
+                var uCV: CVMetalTexture?
+                var vCV: CVMetalTexture?
+                let s0 = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, yW, yH, 0, &yCV
+                )
+                let s1 = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, uW, uH, 1, &uCV
+                )
+                let s2 = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, vW, vH, 2, &vCV
+                )
+                if s0 == kCVReturnSuccess, s1 == kCVReturnSuccess, s2 == kCVReturnSuccess,
+                   let yCV, let uCV, let vCV,
+                   let yTex = CVMetalTextureGetTexture(yCV),
+                   let uTex = CVMetalTextureGetTexture(uCV),
+                   let vTex = CVMetalTextureGetTexture(vCV) {
+                    lastYCVTex = yCV
+                    lastChromaCVTex = uCV
+                    lastVCVTex = vCV
+                    lastYTexture = yTex
+                    lastChromaTexture = uTex
+                    lastVTexture = vTex
+                    lastPixelFormatMode = 2
+                    lastIsFullRange = (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
                 }
             } else {
                 let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -173,9 +247,11 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                 if status == kCVReturnSuccess, let cvTex, let tex = CVMetalTextureGetTexture(cvTex) {
                     lastYCVTex = cvTex
                     lastChromaCVTex = nil
+                    lastVCVTex = nil
                     lastYTexture = tex
                     lastChromaTexture = nil
-                    lastIsNV12 = false
+                    lastVTexture = nil
+                    lastPixelFormatMode = 0
                     lastIsFullRange = false
                 }
             }
@@ -183,13 +259,15 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         }
 
         let activeYTex = (hasActiveVideo ? lastYTexture : nil) ?? fallbackYTexture
-        let activeChromaTex = (hasActiveVideo && lastIsNV12 ? lastChromaTexture : nil) ?? fallbackChromaTexture
+        let activeChromaTex = (hasActiveVideo && lastPixelFormatMode != 0 ? lastChromaTexture : nil) ?? fallbackChromaTexture
+        let activeVTex = (hasActiveVideo && lastPixelFormatMode == 2 ? lastVTexture : nil) ?? fallbackVTexture
         let hasFrame = hasActiveVideo && (lastYTexture != nil)
+        let tanHalfFov = tan(opticalSettings.fovDegrees * (.pi / 180.0) * 0.5)
 
         var uniforms = VRUniforms(
             rotMatrix: motionTracker.currentRotationMatrix(),
             resolution: simd_float2(Float(max(1.0, view.drawableSize.width)), Float(max(1.0, view.drawableSize.height))),
-            fovRadians: opticalSettings.fovDegrees * (.pi / 180.0),
+            tanHalfFov: tanHalfFov,
             distortionK1: opticalSettings.distortionK1,
             distortionK2: opticalSettings.distortionK2,
             ipdShift: opticalSettings.ipdShift,
@@ -201,7 +279,7 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             swapEyes: opticalSettings.swapEyes ? 1 : 0,
             hasVideo: hasFrame ? 1 : 0,
             showCenterLine: opticalSettings.showCenterLine ? 1 : 0,
-            isNV12: (hasFrame && lastIsNV12) ? 1 : 0,
+            pixelFormatMode: hasFrame ? lastPixelFormatMode : 0,
             isFullRange: (hasFrame && lastIsFullRange) ? 1 : 0
         )
 
@@ -209,6 +287,7 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<VRUniforms>.stride, index: 0)
         encoder.setFragmentTexture(activeYTex, index: 0)
         encoder.setFragmentTexture(activeChromaTex, index: 1)
+        encoder.setFragmentTexture(activeVTex, index: 2)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 

@@ -17,7 +17,29 @@ private let ffmpegNetworkOnce: Void = {
     avformat_network_init()
 }()
 
-/// FFmpeg + libdav1d (AV1) + VideoToolbox player engine outputting NV12 CVPixelBuffers for Metal.
+private let videotoolboxGetFormat: @convention(c) (
+    UnsafeMutablePointer<AVCodecContext>?,
+    UnsafePointer<AVPixelFormat>?
+) -> AVPixelFormat = { _, pixFmts in
+    guard let pixFmts else { return AV_PIX_FMT_NONE }
+    var ptr = pixFmts
+    var fallback = AV_PIX_FMT_NONE
+    while ptr.pointee != AV_PIX_FMT_NONE {
+        let fmt = ptr.pointee
+        if fmt == AV_PIX_FMT_VIDEOTOOLBOX {
+            return AV_PIX_FMT_VIDEOTOOLBOX
+        }
+        if fallback == AV_PIX_FMT_NONE,
+           let desc = av_pix_fmt_desc_get(fmt),
+           (desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_HWACCEL)) == 0 {
+            fallback = fmt
+        }
+        ptr = ptr.advanced(by: 1)
+    }
+    return fallback
+}
+
+/// FFmpeg + libdav1d (AV1) + VideoToolbox player engine outputting NV12/YUV420P CVPixelBuffers for Metal.
 final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol {
     @Published private(set) var hasVideo: Bool = false
     @Published private(set) var isPlaying: Bool = false
@@ -26,6 +48,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     @Published private(set) var videoResolution: CGSize = .zero
     @Published private(set) var currentTitle: String = "Lưới cân chỉnh 360°"
     @Published private(set) var errorMessage: String?
+    @Published private(set) var activeBackendName: String = "FFmpeg / dav1d"
 
     @Published var isLooping: Bool = true
     @Published var isMuted: Bool = false {
@@ -35,9 +58,6 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         didSet { timePitchNode.rate = playbackRate }
     }
 
-    var activeBackendName: String { backendLabel }
-
-    private var backendLabel: String = "FFmpeg / dav1d"
     private let decodeQueue = DispatchQueue(label: "com.vrplayer2.ffmpeg.decode", qos: .userInitiated)
     private let bufferLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
@@ -51,6 +71,8 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolWidth: Int = 0
     private var poolHeight: Int = 0
+    private var poolPixelFormat: OSType = 0
+    private var lastPublishedPTS: Double = -1
 
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
@@ -243,6 +265,8 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         pixelBufferPool = nil
         poolWidth = 0
         poolHeight = 0
+        poolPixelFormat = 0
+        lastPublishedPTS = -1
         videoStreamIndex = -1
         audioStreamIndex = -1
     }
@@ -293,21 +317,18 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         }
 
         vCtx.pointee.thread_count = 0 // Auto multi-thread (fast for libdav1d AV1)
+        vCtx.pointee.thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE
 
         // Enable VideoToolbox hardware acceleration when supported (H.264/HEVC/AV1 on A17+).
         var hwDeviceCtx: UnsafeMutablePointer<AVBufferRef>?
         let codecID = vCodec.pointee.id
         let isAV1 = (codecID == AV_CODEC_ID_AV1)
-        if !isAV1 {
-            if av_hwdevice_ctx_create(&hwDeviceCtx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) >= 0,
-               let hwDeviceCtx {
-                vCtx.pointee.hw_device_ctx = av_buffer_ref(hwDeviceCtx)
-                backendLabel = "FFmpeg + VideoToolbox"
-            } else {
-                backendLabel = "FFmpeg"
-            }
-        } else {
-            backendLabel = "FFmpeg / dav1d (AV1)"
+        var chosenBackend = isAV1 ? "FFmpeg / dav1d (AV1)" : "FFmpeg"
+        if av_hwdevice_ctx_create(&hwDeviceCtx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) >= 0,
+           let hwDeviceCtx {
+            vCtx.pointee.hw_device_ctx = av_buffer_ref(hwDeviceCtx)
+            vCtx.pointee.get_format = videotoolboxGetFormat
+            chosenBackend = isAV1 ? "FFmpeg + VT / dav1d" : "FFmpeg + VideoToolbox"
         }
 
         guard avcodec_open2(vCtx, vCodec, nil) >= 0 else {
@@ -332,6 +353,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
 
         DispatchQueue.main.async {
             guard generation == self.loadGeneration else { return }
+            self.activeBackendName = chosenBackend
             self.duration = durSec
             self.videoResolution = res
             if !self.isPausedInternal {
@@ -482,7 +504,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
 
     private func presentVideoFrame(_ frame: UnsafeMutablePointer<AVFrame>, generation: Int) {
         let rawPTS = frame.pointee.best_effort_timestamp
-        let ptsSeconds: Double = (rawPTS != kAVNoPTSValue) ? Double(rawPTS) * videoTimeBase : currentTime
+        let ptsSeconds: Double = (rawPTS != kAVNoPTSValue) ? Double(rawPTS) * videoTimeBase : lastPublishedPTS
 
         let rate = Double(max(0.25, playbackRate))
         let now = CFAbsoluteTimeGetCurrent()
@@ -495,26 +517,49 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             let delay = expectedHostTime - now
             if delay > 0.002 && delay < 0.5 {
                 Thread.sleep(forTimeInterval: delay)
-            } else if delay < -0.25 {
+            } else if delay < -0.40 {
                 syncBasePTS = ptsSeconds
                 syncBaseHostTime = CFAbsoluteTimeGetCurrent()
+            } else if delay < -0.12 {
+                // Skip rendering frame when software decode falls behind so A/V stays responsive.
+                return
             }
         }
 
-        if let pb = makeNV12PixelBuffer(from: frame) {
+        if let pb = makePixelBuffer(from: frame) {
             bufferLock.lock()
             latestPixelBuffer = pb
             hasNewBuffer = true
             bufferLock.unlock()
         }
 
-        DispatchQueue.main.async {
-            guard generation == self.loadGeneration else { return }
-            self.currentTime = ptsSeconds
+        if lastPublishedPTS < 0 || abs(ptsSeconds - lastPublishedPTS) >= 0.25 {
+            lastPublishedPTS = ptsSeconds
+            DispatchQueue.main.async {
+                guard generation == self.loadGeneration else { return }
+                self.currentTime = ptsSeconds
+            }
         }
     }
 
-    private func makeNV12PixelBuffer(from frame: UnsafeMutablePointer<AVFrame>) -> CVPixelBuffer? {
+    private func copyPlane(
+        src: UnsafePointer<UInt8>,
+        srcStride: Int,
+        dst: UnsafeMutablePointer<UInt8>,
+        dstStride: Int,
+        width: Int,
+        height: Int
+    ) {
+        if srcStride == dstStride {
+            memcpy(dst, src, srcStride * height)
+        } else {
+            for row in 0..<height {
+                memcpy(dst.advanced(by: row * dstStride), src.advanced(by: row * srcStride), width)
+            }
+        }
+    }
+
+    private func makePixelBuffer(from frame: UnsafeMutablePointer<AVFrame>) -> CVPixelBuffer? {
         let width = Int(frame.pointee.width)
         let height = Int(frame.pointee.height)
         guard width > 0, height > 0 else { return nil }
@@ -524,7 +569,53 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             return Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeUnretainedValue()
         }
 
-        guard let pool = ensurePixelBufferPool(width: width, height: height) else { return nil }
+        if (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P),
+           let ySrc = frame.pointee.data.0,
+           let uSrc = frame.pointee.data.1,
+           let vSrc = frame.pointee.data.2 {
+            let targetFmt: OSType = (fmt == AV_PIX_FMT_YUVJ420P)
+                ? kCVPixelFormatType_420YpCbCr8PlanarFullRange
+                : kCVPixelFormatType_420YpCbCr8Planar
+            guard let pool = ensurePixelBufferPool(width: width, height: height, pixelFormat: targetFmt) else {
+                return nil
+            }
+            var outBuffer: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer) == kCVReturnSuccess,
+                  let pixelBuffer = outBuffer else {
+                return nil
+            }
+
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+            if let yDest = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?.assumingMemoryBound(to: UInt8.self),
+               let uDest = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)?.assumingMemoryBound(to: UInt8.self),
+               let vDest = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 2)?.assumingMemoryBound(to: UInt8.self) {
+                copyPlane(
+                    src: ySrc, srcStride: Int(frame.pointee.linesize.0),
+                    dst: yDest, dstStride: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0),
+                    width: width, height: height
+                )
+                copyPlane(
+                    src: uSrc, srcStride: Int(frame.pointee.linesize.1),
+                    dst: uDest, dstStride: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1),
+                    width: width / 2, height: height / 2
+                )
+                copyPlane(
+                    src: vSrc, srcStride: Int(frame.pointee.linesize.2),
+                    dst: vDest, dstStride: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 2),
+                    width: width / 2, height: height / 2
+                )
+                return pixelBuffer
+            }
+            return nil
+        }
+
+        guard let pool = ensurePixelBufferPool(
+            width: width,
+            height: height,
+            pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ) else { return nil }
         var outBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer) == kCVReturnSuccess,
               let pixelBuffer = outBuffer else {
@@ -540,31 +631,6 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         }
         let yDestStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         let uvDestStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-
-        if fmt == AV_PIX_FMT_YUV420P,
-           let ySrc = frame.pointee.data.0,
-           let uSrc = frame.pointee.data.1,
-           let vSrc = frame.pointee.data.2 {
-            let ySrcStride = Int(frame.pointee.linesize.0)
-            let uSrcStride = Int(frame.pointee.linesize.1)
-            let vSrcStride = Int(frame.pointee.linesize.2)
-
-            for row in 0..<height {
-                memcpy(yDest.advanced(by: row * yDestStride), ySrc.advanced(by: row * ySrcStride), width)
-            }
-            let chromaH = height / 2
-            let chromaW = width / 2
-            for row in 0..<chromaH {
-                let uRow = uSrc.advanced(by: row * uSrcStride)
-                let vRow = vSrc.advanced(by: row * vSrcStride)
-                let dstRow = uvDest.advanced(by: row * uvDestStride)
-                for col in 0..<chromaW {
-                    dstRow[col * 2] = uRow[col]
-                    dstRow[col * 2 + 1] = vRow[col]
-                }
-            }
-            return pixelBuffer
-        }
 
         // Fallback via libswscale (e.g. 10-bit YUV420P10LE AV1 -> NV12).
         swsCtx = sws_getCachedContext(
@@ -610,12 +676,12 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         return pixelBuffer
     }
 
-    private func ensurePixelBufferPool(width: Int, height: Int) -> CVPixelBufferPool? {
-        if let pixelBufferPool, poolWidth == width, poolHeight == height {
+    private func ensurePixelBufferPool(width: Int, height: Int, pixelFormat: OSType) -> CVPixelBufferPool? {
+        if let pixelBufferPool, poolWidth == width, poolHeight == height, poolPixelFormat == pixelFormat {
             return pixelBufferPool
         }
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            kCVPixelBufferPixelFormatTypeKey as String: Int(pixelFormat),
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -626,6 +692,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         self.pixelBufferPool = newPool
         self.poolWidth = width
         self.poolHeight = height
+        self.poolPixelFormat = pixelFormat
         return newPool
     }
 

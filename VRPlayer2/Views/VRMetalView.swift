@@ -56,7 +56,7 @@ struct VRMetalView: UIViewRepresentable {
         mtkView.framebufferOnly = true
         mtkView.isPaused = false
         mtkView.enableSetNeedsDisplay = false
-        mtkView.preferredFramesPerSecond = UIScreen.main.maximumFramesPerSecond
+        mtkView.preferredFramesPerSecond = 60
 
         mtkView.onTogglePlayPause = { videoEngine.togglePlayPause() }
         mtkView.onSkipBack = { videoEngine.skip(by: -10) }

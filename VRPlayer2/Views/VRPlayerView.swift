@@ -148,9 +148,14 @@ struct VRPlayerView: View {
             if !isSeeking && videoEngine.duration > 0 {
                 seekSliderValue = newTime
             }
-            updateNowPlaying()
         }
         .onChange(of: videoEngine.isPlaying) { _ in
+            updateNowPlaying()
+        }
+        .onChange(of: videoEngine.duration) { _ in
+            updateNowPlaying()
+        }
+        .onChange(of: videoEngine.playbackRate) { _ in
             updateNowPlaying()
         }
         .onChange(of: settingsStore.settings.lockLandscapeInVR) { locked in
@@ -260,6 +265,7 @@ struct VRPlayerView: View {
 
                 Button {
                     videoEngine.skip(by: -10)
+                    updateNowPlaying()
                     scheduleHUDAutoHide()
                 } label: {
                     Image(systemName: "gobackward.10")
@@ -270,6 +276,7 @@ struct VRPlayerView: View {
 
                 Button {
                     videoEngine.skip(by: 10)
+                    updateNowPlaying()
                     scheduleHUDAutoHide()
                 } label: {
                     Image(systemName: "goforward.10")
@@ -297,6 +304,7 @@ struct VRPlayerView: View {
                         isSeeking = editing
                         if !editing {
                             videoEngine.seek(to: seekSliderValue)
+                            updateNowPlaying()
                             scheduleHUDAutoHide()
                         } else {
                             hudHideWorkItem?.cancel()
