@@ -19,23 +19,24 @@ enum AutoStereoDetector {
             fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange
         )
 
-        let basePtr: UnsafePointer<UInt8>?
+        let rawBase: UnsafeMutableRawPointer?
         let bytesPerRow: Int
         let bytesPerPixel: Int
 
         if isPlanarY {
-            basePtr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?.assumingMemoryBound(to: UInt8.self)
+            rawBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
             bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
             bytesPerPixel = 1
         } else if fmt == kCVPixelFormatType_32BGRA {
-            basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self)
+            rawBase = CVPixelBufferGetBaseAddress(pixelBuffer)
             bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
             bytesPerPixel = 4
         } else {
             return nil
         }
 
-        guard let basePtr, bytesPerRow > 0 else { return nil }
+        guard let rawBase, bytesPerRow > 0 else { return nil }
+        let basePtr = rawBase.assumingMemoryBound(to: UInt8.self)
 
         func lumaAt(x: Int, y: Int) -> Double {
             let cx = min(width - 1, max(0, x))

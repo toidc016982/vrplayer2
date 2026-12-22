@@ -20,23 +20,16 @@ private let ffmpegNetworkOnce: Void = {
 private let videotoolboxGetFormat: @convention(c) (
     UnsafeMutablePointer<AVCodecContext>?,
     UnsafePointer<AVPixelFormat>?
-) -> AVPixelFormat = { _, pixFmts in
+) -> AVPixelFormat = { ctx, pixFmts in
     guard let pixFmts else { return AV_PIX_FMT_NONE }
     var ptr = pixFmts
-    var fallback = AV_PIX_FMT_NONE
     while ptr.pointee != AV_PIX_FMT_NONE {
-        let fmt = ptr.pointee
-        if fmt == AV_PIX_FMT_VIDEOTOOLBOX {
+        if ptr.pointee == AV_PIX_FMT_VIDEOTOOLBOX {
             return AV_PIX_FMT_VIDEOTOOLBOX
-        }
-        if fallback == AV_PIX_FMT_NONE,
-           let desc = av_pix_fmt_desc_get(fmt),
-           (desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_HWACCEL)) == 0 {
-            fallback = fmt
         }
         ptr = ptr.advanced(by: 1)
     }
-    return fallback
+    return avcodec_default_get_format(ctx, pixFmts)
 }
 
 /// FFmpeg + libdav1d (AV1) + VideoToolbox player engine outputting NV12/YUV420P CVPixelBuffers for Metal.
@@ -317,7 +310,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         }
 
         vCtx.pointee.thread_count = 0 // Auto multi-thread (fast for libdav1d AV1)
-        vCtx.pointee.thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE
+        vCtx.pointee.thread_type = Int32(FF_THREAD_FRAME | FF_THREAD_SLICE)
 
         // Enable VideoToolbox hardware acceleration when supported (H.264/HEVC/AV1 on A17+).
         var hwDeviceCtx: UnsafeMutablePointer<AVBufferRef>?
@@ -552,7 +545,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     }
 
     private func copyPlane(
-        src: UnsafePointer<UInt8>,
+        src: UnsafeMutablePointer<UInt8>,
         srcStride: Int,
         dst: UnsafeMutablePointer<UInt8>,
         dstStride: Int,
