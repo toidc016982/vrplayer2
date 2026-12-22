@@ -115,6 +115,15 @@ struct VROpticalSettings: Codable, Equatable {
         return copy
     }
 
+    /// Computes IPD shift from physical screen length in millimeters to align virtual eye centers to target IPD (~63mm).
+    static func ipdShiftForScreenLengthMM(
+        _ screenLengthMM: Float,
+        targetIPDMillimeters: Float = 63.0
+    ) -> Float {
+        let halfWidthMM = max(40.0, screenLengthMM * 0.5)
+        return min(max((halfWidthMM - targetIPDMillimeters) / halfWidthMM, -0.15), 0.20)
+    }
+
     /// Computes recommended IPD shift to align virtual eye centers to ~63mm based on physical screen length.
     static func recommendedOpticalCalibrationForCurrentDevice(
         targetIPDMillimeters: Float = 63.0
@@ -124,10 +133,9 @@ struct VROpticalSettings: Codable, Equatable {
         let scale = Float(UIScreen.main.scale)
         let ppi: Float = (scale >= 3.0) ? (longestPx >= 2700 ? 458.0 : 460.0) : 326.0
         let screenLengthMM = (longestPx / ppi) * 25.4
-        let halfWidthMM = max(40.0, screenLengthMM * 0.5)
-        let shift = min(max((halfWidthMM - targetIPDMillimeters) / (halfWidthMM * 0.5), -0.15), 0.20)
+        let shift = ipdShiftForScreenLengthMM(screenLengthMM, targetIPDMillimeters: targetIPDMillimeters)
         let isLargeScreen = screenLengthMM >= 145.0
-        return (shift, isLargeScreen ? 0.88 : 0.94, isLargeScreen ? 82.0 : 86.0)
+        return (shift, isLargeScreen ? 0.88 : 0.92, isLargeScreen ? 82.0 : 84.0)
     }
 }
 

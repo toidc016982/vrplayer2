@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreVideo
 import Foundation
+import QuartzCore
 
 /// Abstraction for VR video playback engines (AVFoundation VideoToolbox & FFmpeg/dav1d).
 protocol VRVideoEngineProtocol: AnyObject {

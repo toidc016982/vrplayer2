@@ -41,11 +41,23 @@ struct VRHeadsetPreset: Identifiable, Equatable {
             vignetteStrength: 0.15
         ),
         VRHeadsetPreset(
+            id: "iphone61",
+            name: "iPhone 6.1\"",
+            subtitle: "Tự căn tâm mắt 63mm cho màn 6.1\"",
+            eyeScale: 0.92,
+            ipdShift: 0.10,
+            verticalOffset: 0.0,
+            distortionK1: 0.15,
+            distortionK2: 0.05,
+            fovDegrees: 84,
+            vignetteStrength: 0.12
+        ),
+        VRHeadsetPreset(
             id: "promax67",
             name: "iPhone Pro Max 6.7\"",
             subtitle: "Tự căn tâm mắt 63mm, nét tâm kính",
             eyeScale: 0.88,
-            ipdShift: 0.16,
+            ipdShift: 0.18,
             verticalOffset: 0.0,
             distortionK1: 0.14,
             distortionK2: 0.05,

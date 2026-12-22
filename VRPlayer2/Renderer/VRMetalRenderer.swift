@@ -159,12 +159,9 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func detectColorMatrixMode(from pixelBuffer: CVPixelBuffer) -> Int32 {
-        if let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
-            let cfStr = attachment as CFTypeRef
-            if CFGetTypeID(cfStr) == CFStringGetTypeID(),
-               CFEqual(cfStr, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
-                return 1
-            }
+        if let matrix = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String,
+           matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+            return 1
         }
         return 0
     }

@@ -1,3 +1,4 @@
+import CoreVideo
 import simd
 import UIKit
 import XCTest
@@ -80,7 +81,7 @@ final class VRMathAndSettingsTests: XCTestCase {
     }
 
     func testAllHeadsetPresetsProduceValidClampedSettings() {
-        XCTAssertEqual(VRHeadsetPreset.allPresets.count, 7)
+        XCTAssertEqual(VRHeadsetPreset.allPresets.count, 8)
         let base = VROpticalSettings()
         for preset in VRHeadsetPreset.allPresets {
             let applied = preset.apply(to: base)
@@ -185,5 +186,13 @@ final class VRMathAndSettingsTests: XCTestCase {
             return (v, v, v)
         }
         XCTAssertEqual(AutoStereoDetector.detect(from: mono), .mono360)
+    }
+
+    func testIPDShiftFormulaFor61And67InchScreens() {
+        let shift61 = VROpticalSettings.ipdShiftForScreenLengthMM(139.8, targetIPDMillimeters: 63.0)
+        XCTAssertEqual(shift61, 0.0987, accuracy: 0.01)
+
+        let shift67 = VROpticalSettings.ipdShiftForScreenLengthMM(154.1, targetIPDMillimeters: 63.0)
+        XCTAssertEqual(shift67, 0.1823, accuracy: 0.01)
     }
 }
