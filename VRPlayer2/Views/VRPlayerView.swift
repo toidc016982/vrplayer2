@@ -254,16 +254,17 @@ struct VRPlayerView: View {
 
     @ViewBuilder
     private func stereoAwareOverlay<Content: View>(isStereo: Bool, @ViewBuilder content: () -> Content) -> some View {
+        let overlay = content()
         if isStereo {
             GeometryReader { geo in
                 let eyeWidth = geo.size.width * 0.5
                 let ipdOffsetPx = CGFloat(settingsStore.settings.ipdShift) * eyeWidth * 0.5
                 HStack(spacing: 0) {
-                    content()
+                    overlay
                         .frame(width: eyeWidth, height: geo.size.height)
                         .offset(x: ipdOffsetPx)
                         .clipped()
-                    content()
+                    overlay
                         .frame(width: eyeWidth, height: geo.size.height)
                         .offset(x: -ipdOffsetPx)
                         .clipped()
@@ -271,7 +272,7 @@ struct VRPlayerView: View {
             }
             .ignoresSafeArea()
         } else {
-            content()
+            overlay
         }
     }
 
