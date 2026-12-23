@@ -32,19 +32,52 @@ final class VideoHistoryStore: ObservableObject {
         load()
     }
 
+    static func documentsRelativeName(for path: String) -> String? {
+        let marker = "/Documents/"
+        guard let range = path.range(of: marker, options: .backwards) else { return nil }
+        let relative = String(path[range.upperBound...])
+        return relative.isEmpty ? nil : relative
+    }
+
+    private func matches(_ item: VideoHistoryItem, url: URL) -> Bool {
+        let isRemote = !url.isFileURL
+        if isRemote {
+            return item.remoteURLString == url.absoluteString
+        }
+        if item.filePathFallback == url.path {
+            return true
+        }
+        if let storedPath = item.filePathFallback,
+           let storedRel = Self.documentsRelativeName(for: storedPath),
+           let targetRel = Self.documentsRelativeName(for: url.path) {
+            return storedRel == targetRel
+        }
+        return false
+    }
+
+    func existingItem(for url: URL) -> VideoHistoryItem? {
+        items.first(where: { matches($0, url: url) })
+    }
+
     func recordOpen(url: URL, title: String? = nil, projection: VRProjectionMode) -> VideoHistoryItem {
         let isRemote = !url.isFileURL
         let displayTitle = title ?? (url.lastPathComponent.isEmpty ? url.absoluteString : url.lastPathComponent)
-        let bookmark = isRemote ? nil : (try? url.bookmarkData(
-            options: [],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        ))
+        let bookmark: Data?
+        if isRemote {
+            bookmark = nil
+        } else {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            bookmark = try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
 
-        if let idx = items.firstIndex(where: {
-            (isRemote && $0.remoteURLString == url.absoluteString) ||
-            (!isRemote && ($0.title == displayTitle || $0.filePathFallback == url.path))
-        }) {
+        if let idx = items.firstIndex(where: { matches($0, url: url) }) {
             var existing = items[idx]
             if let bookmark {
                 existing.bookmarkData = bookmark
@@ -102,17 +135,36 @@ final class VideoHistoryStore: ObservableObject {
                 relativeTo: nil,
                 bookmarkDataIsStale: &isStale
             ) {
-                if isStale, let refreshed = try? resolved.bookmarkData() {
-                    if let idx = items.firstIndex(where: { $0.id == item.id }) {
-                        items[idx].bookmarkData = refreshed
-                        save()
+                if isStale {
+                    let scoped = resolved.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { resolved.stopAccessingSecurityScopedResource() }
+                    }
+                    if let refreshed = try? resolved.bookmarkData(
+                        options: [],
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    ) {
+                        if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                            items[idx].bookmarkData = refreshed
+                            save()
+                        }
                     }
                 }
                 return resolved
             }
         }
-        if let path = item.filePathFallback, FileManager.default.fileExists(atPath: path) {
-            return URL(fileURLWithPath: path)
+        if let path = item.filePathFallback {
+            if FileManager.default.fileExists(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+            if let relName = Self.documentsRelativeName(for: path) {
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let candidate = docs.appendingPathComponent(relName)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
         }
         return nil
     }

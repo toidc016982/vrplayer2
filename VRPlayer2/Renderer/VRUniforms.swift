@@ -25,5 +25,5 @@ struct VRUniforms {
     var showCenterLine: Int32         // 4 bytes
     var pixelFormatMode: Int32        // 4 bytes (0=BGRA, 1=NV12, 2=YUV420P)
     var isFullRange: Int32            // 4 bytes
-    var colorMatrixMode: Int32        // 4 bytes (0=BT.709, 1=BT.601)
+    var colorMatrixMode: Int32        // 4 bytes (0=BT.709, 1=BT.601, 2=BT.2020)
 }

@@ -6,12 +6,13 @@ struct HomeLibraryView: View {
     @ObservedObject var historyStore: VideoHistoryStore
 
     let onOpenURL: (URL) -> Void
-    let onOpenHistoryItem: (VideoHistoryItem) -> Void
+    let onOpenHistoryItem: (VideoHistoryItem, URL) -> Void
     let onOpenCalibration: () -> Void
 
     @State private var showDocumentPicker = false
     @State private var showPhotoPicker = false
     @State private var showURLSheet = false
+    @State private var isImportingPhotoVideo = false
     @State private var urlInputText = ""
     @State private var documentsVideos: [URL] = []
     @State private var alertMessage: String?
@@ -39,6 +40,34 @@ struct HomeLibraryView: View {
                     }
                     .padding(16)
                 }
+
+                if isImportingPhotoVideo {
+                    ZStack {
+                        Color.black.opacity(0.65).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .progressViewStyle(.circular)
+                                .tint(.cyan)
+                                .scaleEffect(1.3)
+                            Text("Đang nhập video từ Ảnh vào thư mục VRPlayer2...")
+                                .font(.subheadline.weight(.semibold))
+                                .multilineTextAlignment(.center)
+                                .foregroundColor(.white)
+                            Text("Video lớn (4–8 GB) có thể mất vài chục giây.")
+                                .font(.caption)
+                                .foregroundColor(.white.opacity(0.72))
+                        }
+                        .padding(24)
+                        .background(.ultraThinMaterial)
+                        .background(Color.black.opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                        .padding(.horizontal, 28)
+                    }
+                }
             }
             .navigationBarHidden(true)
             .onAppear(perform: refreshDocuments)
@@ -48,14 +77,21 @@ struct HomeLibraryView: View {
                 }
             }
             .sheet(isPresented: $showPhotoPicker) {
-                PhotoLibraryVideoPicker { result in
-                    switch result {
-                    case .success(let url):
-                        onOpenURL(url)
-                    case .failure(let err):
-                        alertMessage = err.localizedDescription
+                PhotoLibraryVideoPicker(
+                    onBeginImport: {
+                        isImportingPhotoVideo = true
+                    },
+                    onPick: { result in
+                        isImportingPhotoVideo = false
+                        switch result {
+                        case .success(let url):
+                            refreshDocuments()
+                            onOpenURL(url)
+                        case .failure(let err):
+                            alertMessage = err.localizedDescription
+                        }
                     }
-                }
+                )
             }
             .sheet(isPresented: $showURLSheet) {
                 urlInputSheet
@@ -148,6 +184,7 @@ struct HomeLibraryView: View {
                     .foregroundColor(.white)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
+                .disabled(isImportingPhotoVideo)
             }
 
             Button {
@@ -227,10 +264,17 @@ struct HomeLibraryView: View {
                     HStack(spacing: 12) {
                         Image(systemName: "film")
                             .foregroundColor(.cyan)
-                        Text(url.lastPathComponent)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .foregroundColor(.white)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(url.lastPathComponent)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                                .foregroundColor(.white)
+                            if let sizeText = LocalDocumentsScanner.formattedFileSize(for: url) {
+                                Text(sizeText)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.white.opacity(0.6))
+                            }
+                        }
                         Spacer()
                         Image(systemName: "play.circle.fill")
                             .font(.title3)
@@ -253,8 +297,8 @@ struct HomeLibraryView: View {
             ForEach(historyStore.items) { item in
                 HStack(spacing: 12) {
                     Button {
-                        if historyStore.resolveURL(for: item) != nil {
-                            onOpenHistoryItem(item)
+                        if let resolvedURL = historyStore.resolveURL(for: item) {
+                            onOpenHistoryItem(item, resolvedURL)
                         } else {
                             alertMessage = "Không tìm thấy tệp \"\(item.title)\". Tệp có thể đã bị di chuyển hoặc xóa khỏi thiết bị."
                         }

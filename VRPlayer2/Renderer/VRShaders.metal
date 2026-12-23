@@ -78,6 +78,60 @@ static float4 renderCalibrationGrid(float u, float v, float3 dir, int eye, int i
     return float4(col, 1.0f);
 }
 
+static float4 sampleCatmullRom(
+    texture2d<float> tex,
+    sampler s,
+    float2 uv,
+    float2 texelSize,
+    float2 uvMin,
+    float2 uvMax
+) {
+    float2 halfTexel = texelSize * 0.5f;
+    float2 clampMin = uvMin + halfTexel;
+    float2 clampMax = uvMax - halfTexel;
+
+    float2 samplePos = uv / texelSize;
+    float2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
+    float2 f = samplePos - texPos1;
+
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5f));
+
+    float2 texPos0 = clamp((texPos1 - 1.0f) * texelSize, clampMin, clampMax);
+    float2 texPos3 = clamp((texPos1 + 2.0f) * texelSize, clampMin, clampMax);
+    float2 texPos12 = clamp((texPos1 + offset12) * texelSize, clampMin, clampMax);
+
+    float4 result = float4(0.0f);
+    float wSum = 0.0f;
+
+    float wc = w12.x * w12.y;
+    result += tex.sample(s, float2(texPos12.x, texPos12.y)) * wc;
+    wSum += wc;
+
+    float wt = w12.x * w0.y;
+    result += tex.sample(s, float2(texPos12.x, texPos0.y)) * wt;
+    wSum += wt;
+
+    float wb = w12.x * w3.y;
+    result += tex.sample(s, float2(texPos12.x, texPos3.y)) * wb;
+    wSum += wb;
+
+    float wl = w0.x * w12.y;
+    result += tex.sample(s, float2(texPos0.x, texPos12.y)) * wl;
+    wSum += wl;
+
+    float wr = w3.x * w12.y;
+    result += tex.sample(s, float2(texPos3.x, texPos12.y)) * wr;
+    wSum += wr;
+
+    return result / max(wSum, 1e-5f);
+}
+
 static float sampleLuma(
     texture2d<float> videoTex,
     sampler s,
@@ -146,7 +200,10 @@ fragment float4 vrFragmentShader(
     float3 dir = normalize(u.rotMatrix * rayCam);
 
     int effectiveEye = (u.swapEyes == 1) ? (1 - eye) : eye;
-    float convLon = (u.isStereo == 1) ? (effectiveEye == 0 ? -u.stereoConvergence : u.stereoConvergence) : 0.0f;
+    bool isStereoProjection = (u.projectionMode != 0 && u.projectionMode != 5);
+    float convLon = (u.isStereo == 1 && isStereoProjection)
+        ? (effectiveEye == 0 ? -u.stereoConvergence : u.stereoConvergence)
+        : 0.0f;
 
     float lon = atan2(dir.x, -dir.z);
     float lat = asin(clamp(dir.y, -1.0f, 1.0f));
@@ -223,37 +280,51 @@ fragment float4 vrFragmentShader(
         uvMax = float2(xOff + 0.5f, 1.0f);
     }
 
-    // Luma-only Contrast Adaptive Sharpening (CAS) delta clamped inside active eye UV bounds.
+    // Sample center texel via 5-tap Catmull-Rom Bicubic (clamped per eye) to eliminate square pixel/block artifacts.
+    float4 centerSample = (u.texelSize.x > 0.0f && u.texelSize.y > 0.0f)
+        ? sampleCatmullRom(videoTex, texSampler, texUv, u.texelSize, uvMin, uvMax)
+        : videoTex.sample(texSampler, texUv);
+    float centerLuma = (u.pixelFormatMode == 1 || u.pixelFormatMode == 2)
+        ? centerSample.r
+        : dot(centerSample.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+
+    // Luma-only Contrast Adaptive Sharpening (CAS) with anti-ringing clamp inside active eye UV bounds.
     float sharpenDelta = 0.0f;
-    if (u.sharpness > 0.01f && u.texelSize.x > 0.0f) {
+    if (u.sharpness > 0.01f && u.texelSize.x > 0.0f && u.texelSize.y > 0.0f) {
+        float2 halfTexel = u.texelSize * 0.5f;
+        float2 lumaMin = uvMin + halfTexel;
+        float2 lumaMax = uvMax - halfTexel;
         float2 dx = float2(u.texelSize.x, 0.0f);
         float2 dy = float2(0.0f, u.texelSize.y);
-        float lc = sampleLuma(videoTex, texSampler, texUv, u.pixelFormatMode);
-        float ll = sampleLuma(videoTex, texSampler, clamp(texUv - dx, uvMin, uvMax), u.pixelFormatMode);
-        float lr = sampleLuma(videoTex, texSampler, clamp(texUv + dx, uvMin, uvMax), u.pixelFormatMode);
-        float lt = sampleLuma(videoTex, texSampler, clamp(texUv - dy, uvMin, uvMax), u.pixelFormatMode);
-        float lb = sampleLuma(videoTex, texSampler, clamp(texUv + dy, uvMin, uvMax), u.pixelFormatMode);
+        float lc = centerLuma;
+        float ll = sampleLuma(videoTex, texSampler, clamp(texUv - dx, lumaMin, lumaMax), u.pixelFormatMode);
+        float lr = sampleLuma(videoTex, texSampler, clamp(texUv + dx, lumaMin, lumaMax), u.pixelFormatMode);
+        float lt = sampleLuma(videoTex, texSampler, clamp(texUv - dy, lumaMin, lumaMax), u.pixelFormatMode);
+        float lb = sampleLuma(videoTex, texSampler, clamp(texUv + dy, lumaMin, lumaMax), u.pixelFormatMode);
 
         float mn = min(lc, min(min(ll, lr), min(lt, lb)));
         float mx = max(lc, max(max(ll, lr), max(lt, lb)));
         float amp = clamp(min(mn, 1.0f - mx) / max(mx, 0.001f), 0.0f, 1.0f);
-        float w = sqrt(amp) * (-0.18f * u.sharpness);
+        float w = sqrt(amp) * (-0.16f * u.sharpness);
         float avgN = 0.25f * (ll + lr + lt + lb);
-        sharpenDelta = (lc - avgN) * (-w * 4.0f);
+        sharpenDelta = clamp((lc - avgN) * (-w * 4.0f), -0.12f, 0.12f);
     }
 
     float3 rgb;
     if (u.pixelFormatMode == 1 || u.pixelFormatMode == 2) {
-        float y = clamp(videoTex.sample(texSampler, texUv).r + sharpenDelta, 0.0f, 1.0f);
+        float y = clamp(centerSample.r + sharpenDelta, 0.0f, 1.0f);
         float cb;
         float cr;
         if (u.pixelFormatMode == 1) {
-            float2 cbcr = chromaTex.sample(texSampler, texUv).rg;
+            float2 cbcr = (u.texelSize.x > 0.0f && u.texelSize.y > 0.0f)
+                ? sampleCatmullRom(chromaTex, texSampler, texUv, u.texelSize * 2.0f, uvMin, uvMax).rg
+                : chromaTex.sample(texSampler, texUv).rg;
             cb = cbcr.x - 0.5f;
             cr = cbcr.y - 0.5f;
         } else {
-            cb = chromaTex.sample(texSampler, texUv).r - 0.5f;
-            cr = chromaVTex.sample(texSampler, texUv).r - 0.5f;
+            float2 chromaUV = clamp(texUv, uvMin + u.texelSize, uvMax - u.texelSize);
+            cb = chromaTex.sample(texSampler, chromaUV).r - 0.5f;
+            cr = chromaVTex.sample(texSampler, chromaUV).r - 0.5f;
         }
 
         if (u.colorMatrixMode == 1) {
@@ -267,6 +338,18 @@ fragment float4 vrFragmentShader(
                 rgb.r = yv + 1.596027f * cr;
                 rgb.g = yv - 0.391762f * cb - 0.812968f * cr;
                 rgb.b = yv + 2.017232f * cb;
+            }
+        } else if (u.colorMatrixMode == 2) {
+            // ITU-R BT.2020
+            if (u.isFullRange == 1) {
+                rgb.r = y + 1.474600f * cr;
+                rgb.g = y - 0.164553f * cb - 0.571353f * cr;
+                rgb.b = y + 1.881400f * cb;
+            } else {
+                float yv = 1.164384f * (y - 16.0f / 255.0f);
+                rgb.r = yv + 1.678674f * cr;
+                rgb.g = yv - 0.187326f * cb - 0.650424f * cr;
+                rgb.b = yv + 2.141772f * cb;
             }
         } else {
             // ITU-R BT.709
@@ -283,7 +366,7 @@ fragment float4 vrFragmentShader(
         }
         rgb = clamp(rgb, 0.0f, 1.0f);
     } else {
-        rgb = videoTex.sample(texSampler, texUv).rgb + sharpenDelta;
+        rgb = centerSample.rgb + sharpenDelta;
         rgb = clamp(rgb, 0.0f, 1.0f);
     }
 
@@ -293,5 +376,11 @@ fragment float4 vrFragmentShader(
     rgb = mix(float3(lum), rgb, u.saturation);
     rgb = clamp(rgb, 0.0f, 1.0f);
 
-    return float4(rgb * vignette, 1.0f);
+    // Subtle triangular 8-bit dithering to eliminate banding / square compression blocks in dark gradients.
+    float2 dPos = in.position.xy;
+    float r1 = fract(sin(dot(dPos, float2(12.9898f, 78.233f))) * 43758.5453f);
+    float r2 = fract(sin(dot(dPos + float2(1.0f, 1.0f), float2(12.9898f, 78.233f))) * 43758.5453f);
+    float dither = (r1 + r2 - 1.0f) * (0.5f / 255.0f);
+
+    return float4(clamp(rgb * vignette + dither, 0.0f, 1.0f), 1.0f);
 }

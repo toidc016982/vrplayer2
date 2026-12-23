@@ -27,19 +27,32 @@ final class VRKeyCommandMTKView: MTKView {
     @objc private func cmdRecenter() { onRecenter?() }
 }
 
-/// SwiftUI wrapper around MTKView with pan, tap, double-tap, pinch-FOV, and Bluetooth key commands.
+/// SwiftUI wrapper around MTKView with pan, tap (incl. top-center VR headset button), double-tap, pinch-FOV, and Bluetooth key commands.
 struct VRMetalView: UIViewRepresentable {
     let motionTracker: MotionTracker
     let videoEngine: HybridVRVideoEngine
     let isStereo: Bool
     let opticalSettings: VROpticalSettings
-    let autoStereoTrigger: Int
-    let onSingleTap: () -> Void
+    let videoSessionID: UUID
+    let shouldAutoDetectStereo: Bool
+    let redetectRequestID: UUID
+    let cacheResetID: UUID
+    let isPausedByLifecycle: Bool
+    let onSingleTap: (CGPoint, CGSize) -> Void
     let onDoubleTap: () -> Void
     let onPinchFOV: (Float) -> Void
     let onRecenterKey: () -> Void
     let onVideoFPSUpdate: (Int) -> Void
     let onAutoDetectedProjection: (VRProjectionMode) -> Void
+    let onAutoDetectNoResult: () -> Void
+
+    /// Detects taps coming from a Chinese mobile VR headset's top-center mechanical screen plunger.
+    static func isHeadsetButtonTap(location: CGPoint, in size: CGSize) -> Bool {
+        guard size.width > 0, size.height > 0 else { return false }
+        let nx = location.x / size.width
+        let ny = location.y / size.height
+        return nx >= 0.22 && nx <= 0.78 && ny >= 0.0 && ny <= 0.32
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -57,9 +70,13 @@ struct VRMetalView: UIViewRepresentable {
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.framebufferOnly = true
-        mtkView.isPaused = false
+        mtkView.contentScaleFactor = UIScreen.main.nativeScale
+        mtkView.isPaused = isPausedByLifecycle
         mtkView.enableSetNeedsDisplay = false
-        mtkView.preferredFramesPerSecond = 60
+        let initialFPS = opticalSettings.highRefreshRateEnabled
+            ? max(60, UIScreen.main.maximumFramesPerSecond)
+            : 60
+        mtkView.preferredFramesPerSecond = initialFPS
 
         mtkView.onTogglePlayPause = { videoEngine.togglePlayPause() }
         mtkView.onSkipBack = { videoEngine.skip(by: -10) }
@@ -73,13 +90,17 @@ struct VRMetalView: UIViewRepresentable {
         )
         renderer?.isStereo = isStereo
         renderer?.opticalSettings = opticalSettings
+        renderer?.targetFrameDuration = 1.0 / Double(initialFPS)
         renderer?.onVideoFPSUpdate = onVideoFPSUpdate
         renderer?.onAutoDetectedProjection = onAutoDetectedProjection
-        if autoStereoTrigger != context.coordinator.lastAutoStereoTrigger {
-            context.coordinator.lastAutoStereoTrigger = autoStereoTrigger
-            if autoStereoTrigger > 0 {
-                renderer?.armAutoStereoDetection()
-            }
+        renderer?.onAutoDetectNoResult = onAutoDetectNoResult
+        context.coordinator.isStereo = isStereo
+        context.coordinator.gazeEnabled = opticalSettings.gazeEnabled
+        context.coordinator.lastVideoSessionID = videoSessionID
+        context.coordinator.lastRedetectRequestID = redetectRequestID
+        context.coordinator.lastCacheResetID = cacheResetID
+        if shouldAutoDetectStereo {
+            renderer?.armAutoStereoDetection()
         }
         context.coordinator.renderer = renderer
         mtkView.delegate = renderer
@@ -89,8 +110,10 @@ struct VRMetalView: UIViewRepresentable {
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = context.coordinator
+        context.coordinator.doubleTapGesture = doubleTap
 
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
 
@@ -109,18 +132,49 @@ struct VRMetalView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VRKeyCommandMTKView, context: Context) {
+        context.coordinator.isStereo = isStereo
+        context.coordinator.gazeEnabled = opticalSettings.gazeEnabled
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onDoubleTap = onDoubleTap
         context.coordinator.onPinchFOV = onPinchFOV
         context.coordinator.renderer?.isStereo = isStereo
         context.coordinator.renderer?.opticalSettings = opticalSettings
+        let screen = uiView.window?.screen ?? UIScreen.main
+        let desiredScale = screen.nativeScale
+        if uiView.contentScaleFactor != desiredScale {
+            uiView.contentScaleFactor = desiredScale
+        }
+        let targetFPS = opticalSettings.highRefreshRateEnabled
+            ? max(60, screen.maximumFramesPerSecond)
+            : 60
+        if uiView.preferredFramesPerSecond != targetFPS {
+            uiView.preferredFramesPerSecond = targetFPS
+        }
+        context.coordinator.renderer?.targetFrameDuration = 1.0 / Double(targetFPS)
         context.coordinator.renderer?.onVideoFPSUpdate = onVideoFPSUpdate
         context.coordinator.renderer?.onAutoDetectedProjection = onAutoDetectedProjection
-        if autoStereoTrigger != context.coordinator.lastAutoStereoTrigger {
-            context.coordinator.lastAutoStereoTrigger = autoStereoTrigger
-            if autoStereoTrigger > 0 {
+        context.coordinator.renderer?.onAutoDetectNoResult = onAutoDetectNoResult
+
+        if uiView.isPaused != isPausedByLifecycle {
+            uiView.isPaused = isPausedByLifecycle
+        }
+
+        if videoSessionID != context.coordinator.lastVideoSessionID {
+            context.coordinator.lastVideoSessionID = videoSessionID
+            context.coordinator.renderer?.resetFrameCache()
+            if shouldAutoDetectStereo {
                 context.coordinator.renderer?.armAutoStereoDetection()
             }
+        }
+
+        if cacheResetID != context.coordinator.lastCacheResetID {
+            context.coordinator.lastCacheResetID = cacheResetID
+            context.coordinator.renderer?.resetFrameCache()
+        }
+
+        if redetectRequestID != context.coordinator.lastRedetectRequestID {
+            context.coordinator.lastRedetectRequestID = redetectRequestID
+            context.coordinator.renderer?.armAutoStereoDetection(runImmediatelyOnCachedFrame: true)
         }
 
         uiView.onRecenter = onRecenterKey
@@ -131,23 +185,28 @@ struct VRMetalView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         let motionTracker: MotionTracker
         let videoEngine: HybridVRVideoEngine
         var renderer: VRMetalRenderer?
+        weak var doubleTapGesture: UITapGestureRecognizer?
+        var isStereo: Bool = false
+        var gazeEnabled: Bool = true
 
-        var onSingleTap: () -> Void
+        var onSingleTap: (CGPoint, CGSize) -> Void
         var onDoubleTap: () -> Void
         var onPinchFOV: (Float) -> Void
 
         private var lastPanPoint: CGPoint = .zero
         private var currentSensitivity: Float = 1.0
-        var lastAutoStereoTrigger: Int = 0
+        var lastVideoSessionID: UUID?
+        var lastRedetectRequestID: UUID?
+        var lastCacheResetID: UUID?
 
         init(
             motionTracker: MotionTracker,
             videoEngine: HybridVRVideoEngine,
-            onSingleTap: @escaping () -> Void,
+            onSingleTap: @escaping (CGPoint, CGSize) -> Void,
             onDoubleTap: @escaping () -> Void,
             onPinchFOV: @escaping (Float) -> Void
         ) {
@@ -156,6 +215,18 @@ struct VRMetalView: UIViewRepresentable {
             self.onSingleTap = onSingleTap
             self.onDoubleTap = onDoubleTap
             self.onPinchFOV = onPinchFOV
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // In VR headset mode with Gaze enabled, reject top-center touches from doubleTap immediately
+            // so the mechanical headset button fires without waiting ~300ms or swallowing fast double taps.
+            if gestureRecognizer === doubleTapGesture, isStereo, gazeEnabled, let view = gestureRecognizer.view {
+                let loc = touch.location(in: view)
+                if VRMetalView.isHeadsetButtonTap(location: loc, in: view.bounds.size) {
+                    return false
+                }
+            }
+            return true
         }
 
         @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -174,8 +245,12 @@ struct VRMetalView: UIViewRepresentable {
             }
         }
 
-        @objc func handleSingleTap() {
-            onSingleTap()
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view else {
+                onSingleTap(.zero, .zero)
+                return
+            }
+            onSingleTap(gesture.location(in: view), view.bounds.size)
         }
 
         @objc func handleDoubleTap() {

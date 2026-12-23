@@ -37,10 +37,11 @@ struct DocumentVideoPicker: UIViewControllerRepresentable {
 
 /// Photos library video picker using PHPickerViewController.
 struct PhotoLibraryVideoPicker: UIViewControllerRepresentable {
+    let onBeginImport: () -> Void
     let onPick: (Result<URL, Error>) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick)
+        Coordinator(onBeginImport: onBeginImport, onPick: onPick)
     }
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
@@ -56,9 +57,11 @@ struct PhotoLibraryVideoPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onBeginImport: () -> Void
         let onPick: (Result<URL, Error>) -> Void
 
-        init(onPick: @escaping (Result<URL, Error>) -> Void) {
+        init(onBeginImport: @escaping () -> Void, onPick: @escaping (Result<URL, Error>) -> Void) {
+            self.onBeginImport = onBeginImport
             self.onPick = onPick
         }
 
@@ -75,6 +78,7 @@ struct PhotoLibraryVideoPicker: UIViewControllerRepresentable {
                 return
             }
 
+            DispatchQueue.main.async { self.onBeginImport() }
             provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { tempURL, error in
                 if let error {
                     DispatchQueue.main.async { self.onPick(.failure(error)) }
@@ -91,19 +95,29 @@ struct PhotoLibraryVideoPicker: UIViewControllerRepresentable {
                     return
                 }
 
-                let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("PickedVideos", isDirectory: true)
-                try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                try? FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
 
-                // Clean older cached picks so storage stays bounded.
-                if let oldFiles = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
-                    for old in oldFiles {
-                        try? FileManager.default.removeItem(at: old)
-                    }
+                let rawName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackName = tempURL.deletingPathExtension().lastPathComponent
+                let chosenBase = (rawName?.isEmpty == false ? rawName! : (fallbackName.isEmpty ? "VR_Video" : fallbackName))
+                let invalidChars = CharacterSet(charactersIn: "/:\\")
+                let sanitizedBase = chosenBase.components(separatedBy: invalidChars).joined(separator: "_")
+                let ext = tempURL.pathExtension.isEmpty ? "mp4" : tempURL.pathExtension
+                let baseWithoutExt: String
+                if sanitizedBase.lowercased().hasSuffix(".\(ext.lowercased())") {
+                    baseWithoutExt = String(sanitizedBase.dropLast(ext.count + 1))
+                } else {
+                    baseWithoutExt = sanitizedBase
                 }
 
-                let ext = tempURL.pathExtension.isEmpty ? "mp4" : tempURL.pathExtension
-                let destURL = cacheDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                var destURL = docsDir.appendingPathComponent("\(baseWithoutExt).\(ext)")
+                var counter = 2
+                while FileManager.default.fileExists(atPath: destURL.path) {
+                    destURL = docsDir.appendingPathComponent("\(baseWithoutExt) (\(counter)).\(ext)")
+                    counter += 1
+                }
+
                 do {
                     try FileManager.default.copyItem(at: tempURL, to: destURL)
                     DispatchQueue.main.async { self.onPick(.success(destURL)) }
@@ -131,5 +145,14 @@ enum LocalDocumentsScanner {
         return urls
             .filter { videoExtensions.contains($0.pathExtension.lowercased()) }
             .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    static func formattedFileSize(for url: URL) -> String? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let bytes = values.fileSize,
+              bytes > 0 else {
+            return nil
+        }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 }

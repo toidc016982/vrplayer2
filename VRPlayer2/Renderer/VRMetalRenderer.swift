@@ -20,8 +20,10 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
 
     var isStereo: Bool = false
     var opticalSettings: VROpticalSettings = VROpticalSettings()
+    var targetFrameDuration: CFTimeInterval = 1.0 / 60.0
     var onVideoFPSUpdate: ((Int) -> Void)?
     var onAutoDetectedProjection: ((VRProjectionMode) -> Void)?
+    var onAutoDetectNoResult: (() -> Void)?
 
     private var lastYCVTex: CVMetalTexture?
     private var lastChromaCVTex: CVMetalTexture?
@@ -29,17 +31,24 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     private var lastYTexture: MTLTexture?
     private var lastChromaTexture: MTLTexture?
     private var lastVTexture: MTLTexture?
+    private var lastPixelBuffer: CVPixelBuffer?
     private var lastPixelFormatMode: Int32 = 0
     private var lastIsFullRange: Bool = false
     private var lastColorMatrixMode: Int32 = 0
     private var lastTexWidth: Int = 0
     private var lastTexHeight: Int = 0
 
+    private let autoDetectQueue = DispatchQueue(label: "com.vrplayer2.autostereo", qos: .utility)
     private var autoDetectPending: Bool = false
+    private var autoDetectInFlight: Bool = false
     private var autoDetectAttempts: Int = 0
+    private var autoDetectGeneration: Int = 0
+    private var autoDetectIsManualPaused: Bool = false
+    private var framesSinceCacheFlush: Int = 0
 
     private var fpsFrameCount: Int = 0
-    private var fpsWindowStart: CFTimeInterval = CACurrentMediaTime()
+    private var fpsWindowStart: CFTimeInterval = 0
+    private var lastFrameTimestamp: CFTimeInterval = 0
 
     init?(mtkView: MTKView, motionTracker: MotionTracker, videoEngine: any VRVideoEngineProtocol) {
         guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
@@ -129,18 +138,63 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         self.textureCache = cache
     }
 
-    func armAutoStereoDetection() {
+    func armAutoStereoDetection(runImmediatelyOnCachedFrame: Bool = false) {
+        autoDetectGeneration += 1
         autoDetectPending = true
+        autoDetectInFlight = false
         autoDetectAttempts = 0
+        autoDetectIsManualPaused = runImmediatelyOnCachedFrame && !(videoEngine?.isPlaying ?? false)
+
+        if runImmediatelyOnCachedFrame, let cached = lastPixelBuffer {
+            scheduleAutoStereoDetection(on: cached)
+        }
+    }
+
+    private func scheduleAutoStereoDetection(on pixelBuffer: CVPixelBuffer) {
+        guard autoDetectPending && !autoDetectInFlight else { return }
+        autoDetectInFlight = true
+        autoDetectAttempts += 1
+        let gen = autoDetectGeneration
+        let manualPaused = autoDetectIsManualPaused
+        autoDetectQueue.async { [weak self] in
+            let detected = AutoStereoDetector.detect(from: pixelBuffer)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.autoDetectInFlight = false
+                guard gen == self.autoDetectGeneration else { return }
+                if let detected {
+                    self.autoDetectPending = false
+                    self.autoDetectIsManualPaused = false
+                    self.onAutoDetectedProjection?(detected)
+                } else if manualPaused {
+                    self.autoDetectPending = false
+                    self.autoDetectIsManualPaused = false
+                    self.onAutoDetectNoResult?()
+                } else if self.autoDetectAttempts >= 30 {
+                    self.autoDetectPending = false
+                }
+            }
+        }
     }
 
     func resetFrameCache() {
+        autoDetectGeneration += 1
+        autoDetectPending = false
+        autoDetectInFlight = false
+        autoDetectAttempts = 0
+        autoDetectIsManualPaused = false
+        framesSinceCacheFlush = 0
+        fpsFrameCount = 0
+        fpsWindowStart = 0
+        lastFrameTimestamp = 0
+
         lastYCVTex = nil
         lastChromaCVTex = nil
         lastVCVTex = nil
         lastYTexture = nil
         lastChromaTexture = nil
         lastVTexture = nil
+        lastPixelBuffer = nil
         lastPixelFormatMode = 0
         lastIsFullRange = false
         lastColorMatrixMode = 0
@@ -159,9 +213,13 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func detectColorMatrixMode(from pixelBuffer: CVPixelBuffer) -> Int32 {
-        if let matrix = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String,
-           matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
-            return 1
+        if let matrix = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String {
+            if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+                return 1
+            }
+            if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+                return 2
+            }
         }
         return 0
     }
@@ -174,6 +232,7 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let now = CACurrentMediaTime()
         let hasActiveVideo = videoEngine?.hasVideo ?? false
         if !hasActiveVideo {
             lastYCVTex = nil
@@ -182,33 +241,41 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
             lastYTexture = nil
             lastChromaTexture = nil
             lastVTexture = nil
+            lastPixelBuffer = nil
             lastPixelFormatMode = 0
             lastIsFullRange = false
             lastColorMatrixMode = 0
             lastTexWidth = 0
             lastTexHeight = 0
-        } else if let pixelBuffer = videoEngine?.copyCurrentPixelBuffer(), let cache = textureCache {
-            fpsFrameCount += 1
-            let now = CACurrentMediaTime()
-            if now - fpsWindowStart >= 1.0 {
-                let measured = Int(round(Double(fpsFrameCount) / (now - fpsWindowStart)))
+            if fpsWindowStart != 0 {
+                fpsWindowStart = 0
                 fpsFrameCount = 0
-                fpsWindowStart = now
+                lastFrameTimestamp = 0
                 if let onVideoFPSUpdate {
-                    DispatchQueue.main.async { onVideoFPSUpdate(measured) }
+                    DispatchQueue.main.async { onVideoFPSUpdate(0) }
                 }
             }
-
-            if autoDetectPending {
-                autoDetectAttempts += 1
-                if let detected = AutoStereoDetector.detect(from: pixelBuffer) {
-                    autoDetectPending = false
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onAutoDetectedProjection?(detected)
+        } else if let pixelBuffer = videoEngine?.copyCurrentPixelBuffer(forHostTime: now + targetFrameDuration), let cache = textureCache {
+            if fpsWindowStart == 0 {
+                fpsWindowStart = now
+                fpsFrameCount = 0
+            } else {
+                fpsFrameCount += 1
+                let elapsed = now - fpsWindowStart
+                if elapsed >= 1.0 {
+                    let measured = Int(round(Double(fpsFrameCount) / elapsed))
+                    fpsFrameCount = 0
+                    fpsWindowStart = now
+                    if let onVideoFPSUpdate {
+                        DispatchQueue.main.async { onVideoFPSUpdate(measured) }
                     }
-                } else if autoDetectAttempts >= 30 {
-                    autoDetectPending = false
                 }
+            }
+            lastFrameTimestamp = now
+            lastPixelBuffer = pixelBuffer
+
+            if autoDetectPending && !autoDetectInFlight {
+                scheduleAutoStereoDetection(on: pixelBuffer)
             }
 
             lastTexWidth = CVPixelBufferGetWidth(pixelBuffer)
@@ -243,6 +310,34 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                     lastVTexture = nil
                     lastPixelFormatMode = 1
                     lastIsFullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                }
+            } else if fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                      fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
+                let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+                let yH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+                let cW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+                let cH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+
+                var yCV: CVMetalTexture?
+                var cCV: CVMetalTexture?
+                let s0 = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .r16Unorm, yW, yH, 0, &yCV
+                )
+                let s1 = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, cache, pixelBuffer, nil, .rg16Unorm, cW, cH, 1, &cCV
+                )
+                if s0 == kCVReturnSuccess, s1 == kCVReturnSuccess,
+                   let yCV, let cCV,
+                   let yTex = CVMetalTextureGetTexture(yCV),
+                   let cTex = CVMetalTextureGetTexture(cCV) {
+                    lastYCVTex = yCV
+                    lastChromaCVTex = cCV
+                    lastVCVTex = nil
+                    lastYTexture = yTex
+                    lastChromaTexture = cTex
+                    lastVTexture = nil
+                    lastPixelFormatMode = 1
+                    lastIsFullRange = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
                 }
             } else if fmt == kCVPixelFormatType_420YpCbCr8Planar ||
                       fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange {
@@ -295,7 +390,17 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
                     lastIsFullRange = false
                 }
             }
-            CVMetalTextureCacheFlush(cache, 0)
+            framesSinceCacheFlush += 1
+            if framesSinceCacheFlush >= 30 {
+                framesSinceCacheFlush = 0
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+        } else if fpsWindowStart != 0 && lastFrameTimestamp > 0 && (now - lastFrameTimestamp) > 1.5 {
+            fpsWindowStart = 0
+            fpsFrameCount = 0
+            if let onVideoFPSUpdate {
+                DispatchQueue.main.async { onVideoFPSUpdate(0) }
+            }
         }
 
         let activeYTex = (hasActiveVideo ? lastYTexture : nil) ?? fallbackYTexture
@@ -340,6 +445,14 @@ final class VRMetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(activeVTex, index: 2)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
+
+        // Keep CVMetalTexture wrappers alive until GPU finishes reading pooled CVPixelBuffers.
+        let heldCVTextures: [CVMetalTexture] = [lastYCVTex, lastChromaCVTex, lastVCVTex].compactMap { $0 }
+        if !heldCVTextures.isEmpty {
+            commandBuffer.addCompletedHandler { _ in
+                _ = heldCVTextures
+            }
+        }
 
         commandBuffer.present(drawable)
         commandBuffer.commit()

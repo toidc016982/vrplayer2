@@ -61,6 +61,27 @@ enum VRMath {
         let qPitch = simd_quatf(angle: pitch, axis: simd_float3(1, 0, 0))
         return simd_normalize(qYaw * qPitch)
     }
+
+    /// Computes relative yaw/pitch angles in the anchor quaternion's local frame (avoids gimbal lock when lying down).
+    static func relativeLookAngles(
+        from anchor: simd_quatf,
+        to current: simd_quatf
+    ) -> (yawDegrees: Float, pitchDegrees: Float) {
+        let rel = simd_normalize(anchor.inverse * current)
+        let dir = simd_normalize(rel.act(simd_float3(0, 0, -1)))
+        let yaw = atan2(dir.x, -dir.z) * (180.0 / .pi)
+        let pitch = asin(min(1, max(-1, dir.y))) * (180.0 / .pi)
+        return (yaw, pitch)
+    }
+
+    /// Smoothly interpolates camera orientation using SLERP, snapping on large jumps (>~45°).
+    static func slerpCamera(from previous: simd_quatf, to target: simd_quatf, dt: Float) -> simd_quatf {
+        let dotVal = abs(simd_dot(previous.vector, target.vector))
+        if dotVal < 0.9238 { return target }
+        let clampedDt = min(max(dt, 0.001), 0.05)
+        let alpha = 1.0 - exp(-clampedDt / 0.012)
+        return simd_normalize(simd_slerp(previous, target, alpha))
+    }
 }
 
 /// 100Hz CoreMotion head-tracker + touch-pan camera controller.
@@ -99,6 +120,8 @@ final class MotionTracker: ObservableObject {
     private var _manualPitch: Float = 0
     private var _gyroEnabledInternal: Bool = false
     private var _hasGyroDataInternal: Bool = false
+    private var _smoothedGyroQuat: simd_quatf?
+    private var _lastSmoothTime: CFAbsoluteTime = 0
     private var orientationObserver: NSObjectProtocol?
 
     init() {
@@ -117,7 +140,13 @@ final class MotionTracker: ObservableObject {
         if let orientationObserver {
             NotificationCenter.default.removeObserver(orientationObserver)
         }
-        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        if Thread.isMainThread {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        } else {
+            DispatchQueue.main.async {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            }
+        }
         motionManager.stopDeviceMotionUpdates()
     }
 
@@ -176,8 +205,19 @@ final class MotionTracker: ObservableObject {
     func stopGyro() {
         lock.lock()
         _gyroEnabledInternal = false
+        _hasGyroDataInternal = false
+        _smoothedGyroQuat = nil
+        _lastSmoothTime = 0
         lock.unlock()
-        gyroEnabled = false
+        if Thread.isMainThread {
+            gyroEnabled = false
+            hasGyroData = false
+        } else {
+            DispatchQueue.main.async {
+                self.gyroEnabled = false
+                self.hasGyroData = false
+            }
+        }
         if motionManager.isDeviceMotionActive {
             motionManager.stopDeviceMotionUpdates()
         }
@@ -204,6 +244,8 @@ final class MotionTracker: ObservableObject {
             _manualYaw = 0
             _manualPitch = 0
         }
+        _smoothedGyroQuat = nil
+        _lastSmoothTime = 0
         lock.unlock()
     }
 
@@ -218,6 +260,8 @@ final class MotionTracker: ObservableObject {
             _manualYaw += dx * scale
             _manualPitch = min(maxPitch, max(-maxPitch, _manualPitch + dy * scale))
         }
+        _smoothedGyroQuat = nil
+        _lastSmoothTime = 0
         lock.unlock()
     }
 
@@ -230,8 +274,8 @@ final class MotionTracker: ObservableObject {
         return (yaw, pitch)
     }
 
-    /// Thread-safe 3x3 rotation matrix sampled every frame by Metal's render loop.
-    func currentRotationMatrix() -> simd_float3x3 {
+    /// Thread-safe camera orientation quaternion sampled by Metal rendering and Gaze anchoring.
+    func currentCameraQuaternion() -> simd_quatf {
         lock.lock()
         let useGyro = _gyroEnabledInternal && _hasGyroDataInternal
         let devQ = _deviceQuat
@@ -242,17 +286,33 @@ final class MotionTracker: ObservableObject {
         let mPitch = _manualPitch
         lock.unlock()
 
-        let finalQuat: simd_quatf
         if useGyro {
-            finalQuat = VRMath.cameraQuat(
+            let rawQ = VRMath.cameraQuat(
                 cmQuaternion: devQ,
                 orientation: orient,
                 yawOffset: yawOff,
                 pitchOffset: pitchOff
             )
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            let smoothed: simd_quatf
+            if let prev = _smoothedGyroQuat, _lastSmoothTime > 0 {
+                let dt = Float(now - _lastSmoothTime)
+                smoothed = VRMath.slerpCamera(from: prev, to: rawQ, dt: dt)
+            } else {
+                smoothed = rawQ
+            }
+            _smoothedGyroQuat = smoothed
+            _lastSmoothTime = now
+            lock.unlock()
+            return smoothed
         } else {
-            finalQuat = VRMath.manualCameraQuat(yaw: mYaw, pitch: mPitch)
+            return VRMath.manualCameraQuat(yaw: mYaw, pitch: mPitch)
         }
-        return simd_float3x3(finalQuat)
+    }
+
+    /// Thread-safe 3x3 rotation matrix sampled every frame by Metal's render loop.
+    func currentRotationMatrix() -> simd_float3x3 {
+        simd_float3x3(currentCameraQuaternion())
     }
 }

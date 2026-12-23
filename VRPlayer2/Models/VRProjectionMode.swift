@@ -42,6 +42,9 @@ enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
         }
     }
 
+    /// Simplified set of core projection modes exposed in the manual override picker.
+    static let quickModes: [VRProjectionMode] = [.sbs180, .mono360, .tb360, .sbs360]
+
     var isStereoscopic3D: Bool {
         switch self {
         case .mono360, .mono180:
@@ -64,8 +67,8 @@ enum VRProjectionMode: Int32, CaseIterable, Codable, Identifiable {
 
         let isFisheye = lower.contains("fisheye") || joined.contains(" rf52 ")
         if isFisheye {
-            if joined.contains(" 200 ") || lower.contains("200") { return .fisheye200SBS }
-            if joined.contains(" 190 ") || lower.contains("190") { return .fisheye190SBS }
+            if joined.contains(" 200 ") || joined.contains(" 200deg ") || joined.contains(" fisheye200 ") { return .fisheye200SBS }
+            if joined.contains(" 190 ") || joined.contains(" 190deg ") || joined.contains(" fisheye190 ") { return .fisheye190SBS }
             return .fisheye180SBS
         }
 

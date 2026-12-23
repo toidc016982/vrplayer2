@@ -1,5 +1,42 @@
+import AVFoundation
 import Foundation
 import MediaPlayer
+import SwiftUI
+import UIKit
+
+/// Adjusts iPhone / Bluetooth system output volume via a hidden MPVolumeView slider.
+final class SystemVolumeController: ObservableObject {
+    fileprivate let volumeView: MPVolumeView = {
+        let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+        view.alpha = 0.001
+        view.isUserInteractionEnabled = false
+        return view
+    }()
+
+    @discardableResult
+    func adjustVolume(by delta: Float) -> Float {
+        let current = AVAudioSession.sharedInstance().outputVolume
+        let target = min(max(current + delta, 0.0), 1.0)
+        if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
+            DispatchQueue.main.async {
+                slider.value = target
+                slider.sendActions(for: .valueChanged)
+            }
+        }
+        return target
+    }
+}
+
+/// Hosts the hidden MPVolumeView inside SwiftUI so system volume adjustments take effect on iOS devices.
+struct SystemVolumeBridge: UIViewRepresentable {
+    let controller: SystemVolumeController
+
+    func makeUIView(context: Context) -> MPVolumeView {
+        controller.volumeView
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
 
 /// Bridges Bluetooth headphones / VR remote media buttons to VRPlayer2 playback actions.
 final class RemoteControlManager {

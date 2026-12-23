@@ -3,6 +3,12 @@ import SwiftUI
 /// Translucent floating drawer for live optical calibration while watching VR output.
 struct OpticalSettingsSheet: View {
     @ObservedObject var settingsStore: VROpticalSettingsStore
+    let backendName: String
+    let codecInfo: String
+    let resolution: CGSize
+    let currentFPS: Int
+    let hasVideo: Bool
+    let onRedetectProjection: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -84,14 +90,33 @@ struct OpticalSettingsSheet: View {
             }
         }
 
-        // Projection Mode
+        // Projection Mode (simplified to 4 core modes + Auto-detect button)
         VStack(alignment: .leading, spacing: 6) {
-            Text("Định dạng video")
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.cyan)
+            HStack {
+                Text("Định dạng video")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                if hasVideo {
+                    Button {
+                        onRedetectProjection()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wand.and.stars")
+                            Text("Tự nhận diện")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.cyan)
+                    }
+                }
+            }
+
+            let modes = VRProjectionMode.quickModes.contains(settingsStore.settings.projection)
+                ? VRProjectionMode.quickModes
+                : (VRProjectionMode.quickModes + [settingsStore.settings.projection])
 
             Picker("Định dạng video", selection: $settingsStore.settings.projection) {
-                ForEach(VRProjectionMode.allCases) { mode in
+                ForEach(modes) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
@@ -102,6 +127,31 @@ struct OpticalSettingsSheet: View {
             .padding(.vertical, 6)
             .background(Color.white.opacity(0.10))
             .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+
+        // Decoder Backend Preference & Diagnostics
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Bộ giải mã video")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.cyan)
+
+            Picker("Bộ giải mã", selection: $settingsStore.settings.backendPreference) {
+                ForEach(VRBackendPreference.allCases) { pref in
+                    Text(pref.title).tag(pref)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if hasVideo {
+                let resPart = (resolution.width > 0 && resolution.height > 0)
+                    ? " • \(Int(resolution.width))×\(Int(resolution.height))"
+                    : ""
+                let codecPart = codecInfo.isEmpty ? "" : " • \(codecInfo)"
+                let fpsPart = currentFPS > 0 ? " • \(currentFPS) fps" : ""
+                Text("\(backendName)\(codecPart)\(resPart)\(fpsPart)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.75))
+            }
         }
 
         Button {
@@ -247,6 +297,7 @@ struct OpticalSettingsSheet: View {
             Toggle("Hiện vạch căn giữa kính", isOn: $settingsStore.settings.showCenterLine)
             Toggle("Tự khóa ngang khi bật VR", isOn: $settingsStore.settings.lockLandscapeInVR)
             Toggle("Điều khiển ánh mắt (Gaze)", isOn: $settingsStore.settings.gazeEnabled)
+            Toggle("Tần số quét cao 120 Hz (ProMotion)", isOn: $settingsStore.settings.highRefreshRateEnabled)
         }
         .font(.caption.weight(.medium))
         .tint(.cyan)

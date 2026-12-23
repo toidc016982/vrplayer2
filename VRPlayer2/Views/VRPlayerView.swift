@@ -1,22 +1,31 @@
 import SwiftUI
 import UIKit
 
-/// Fullscreen Metal VR player with auto-hiding HUD, 5s headset countdown, and live optical tuning.
+/// Fullscreen Metal VR player with auto-hiding responsive HUD, headset-button centered Gaze bar, and live optical tuning.
 struct VRPlayerView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @ObservedObject var settingsStore: VROpticalSettingsStore
     @ObservedObject var historyStore: VideoHistoryStore
     @ObservedObject var motionTracker: MotionTracker
     @ObservedObject var videoEngine: HybridVRVideoEngine
 
     @Binding var activeHistoryItem: VideoHistoryItem?
-    let autoStereoTrigger: Int
+    let videoSessionID: UUID
+    let shouldAutoDetectStereo: Bool
     let startInVRMode: Bool
     let onClose: () -> Void
 
+    @State private var redetectRequestID = UUID()
+    @State private var cacheResetID = UUID()
     @State private var isStereo: Bool = false
+    @State private var isGazeMenuVisible: Bool = false
     @State private var showHUD: Bool = true
     @State private var showSettings: Bool = false
     @State private var hudHideWorkItem: DispatchWorkItem?
+
+    @State private var isSceneActive: Bool = true
+    @State private var wasGyroEnabledBeforeBackground: Bool = false
 
     @State private var isSeeking: Bool = false
     @State private var seekSliderValue: Double = 0
@@ -28,16 +37,27 @@ struct VRPlayerView: View {
     @State private var toastMessage: String?
     @State private var toastWorkItem: DispatchWorkItem?
     @State private var remoteControl = RemoteControlManager()
+    @StateObject private var volumeController = SystemVolumeController()
 
     var body: some View {
         ZStack {
+            // Hidden MPVolumeView bridge for reliable system/Bluetooth volume control from Gaze menu.
+            SystemVolumeBridge(controller: volumeController)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
             VRMetalView(
                 motionTracker: motionTracker,
                 videoEngine: videoEngine,
                 isStereo: isStereo,
                 opticalSettings: settingsStore.settings,
-                autoStereoTrigger: autoStereoTrigger,
-                onSingleTap: toggleHUD,
+                videoSessionID: videoSessionID,
+                shouldAutoDetectStereo: shouldAutoDetectStereo,
+                redetectRequestID: redetectRequestID,
+                cacheResetID: cacheResetID,
+                isPausedByLifecycle: !isSceneActive,
+                onSingleTap: handleSingleTap,
                 onDoubleTap: handleDoubleTap,
                 onPinchFOV: handlePinchFOV,
                 onRecenterKey: {
@@ -58,19 +78,21 @@ struct VRPlayerView: View {
                         )
                     }
                     showToast("Tự nhận diện: \(detected.shortBadge)")
+                },
+                onAutoDetectNoResult: {
+                    showToast("Khung hình quá tối — hãy phát hoặc tua sang cảnh sáng hơn rồi thử lại")
                 }
             )
             .ignoresSafeArea()
 
-            // VR Gaze (eye-look) overlay when inside headset
-            if isStereo && settingsStore.settings.gazeEnabled && !showHUD && countdownRemaining == 0 {
+            // Centered stereo Gaze bar mounted only while open (zero 20Hz timer overhead when hidden).
+            if isStereo && settingsStore.settings.gazeEnabled && isGazeMenuVisible && !showHUD && countdownRemaining == 0 {
                 VRGazeOverlay(
                     motionTracker: motionTracker,
                     ipdShift: settingsStore.settings.ipdShift,
                     isPlaying: videoEngine.isPlaying,
                     duration: videoEngine.duration,
                     currentTime: videoEngine.currentTime,
-                    projectionBadge: settingsStore.settings.projection.shortBadge,
                     onAction: handleGazeAction,
                     onSeek: { sec in
                         videoEngine.seek(to: sec)
@@ -79,10 +101,11 @@ struct VRPlayerView: View {
                     }
                 )
                 .ignoresSafeArea()
+                .transition(.opacity)
             }
 
-            // Center Play button when video is loaded and paused
-            if videoEngine.hasVideo && !videoEngine.isPlaying && countdownRemaining == 0 {
+            // Center Play button when video is loaded and paused (hidden inside headset when HUD is closed).
+            if videoEngine.hasVideo && !videoEngine.isPlaying && countdownRemaining == 0 && (!isStereo || showHUD) {
                 Button {
                     videoEngine.play()
                     scheduleHUDAutoHide()
@@ -103,11 +126,14 @@ struct VRPlayerView: View {
 
             // HUD Overlay
             if showHUD && countdownRemaining == 0 {
-                VStack(spacing: 0) {
-                    topHUDBar
-                    Spacer()
-                    if videoEngine.hasVideo {
-                        bottomHUDBar
+                GeometryReader { geo in
+                    let isCompactWidth = geo.size.width < 560
+                    VStack(spacing: 0) {
+                        topHUDBar
+                        Spacer()
+                        if videoEngine.hasVideo {
+                            bottomHUDBar(isCompact: isCompactWidth)
+                        }
                     }
                 }
                 .transition(.opacity)
@@ -117,10 +143,22 @@ struct VRPlayerView: View {
             if showSettings && countdownRemaining == 0 {
                 HStack {
                     Spacer()
-                    OpticalSettingsSheet(settingsStore: settingsStore) {
-                        showSettings = false
-                        scheduleHUDAutoHide()
-                    }
+                    OpticalSettingsSheet(
+                        settingsStore: settingsStore,
+                        backendName: videoEngine.activeBackendName,
+                        codecInfo: videoEngine.videoCodecInfo,
+                        resolution: videoEngine.videoResolution,
+                        currentFPS: currentVideoFPS,
+                        hasVideo: videoEngine.hasVideo,
+                        onRedetectProjection: {
+                            redetectRequestID = UUID()
+                            showToast("Đang nhận diện lại định dạng video...")
+                        },
+                        onClose: {
+                            showSettings = false
+                            scheduleHUDAutoHide()
+                        }
+                    )
                     .padding(.vertical, 54)
                     .padding(.trailing, 12)
                 }
@@ -132,21 +170,26 @@ struct VRPlayerView: View {
                 countdownOverlay
             }
 
-            // Error banner or Toast notification
+            // Error banner or Toast notification (duplicated per eye in VR stereo mode)
             if let error = videoEngine.errorMessage {
-                errorBanner(error)
+                stereoAwareOverlay(isStereo: isStereo) {
+                    errorBanner(error)
+                }
             } else if let toastMessage {
-                VStack {
-                    Text(toastMessage)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial)
-                        .background(Color.black.opacity(0.6))
-                        .clipShape(Capsule())
-                        .padding(.top, 58)
-                    Spacer()
+                stereoAwareOverlay(isStereo: isStereo) {
+                    VStack {
+                        Text(toastMessage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial)
+                            .background(Color.black.opacity(0.62))
+                            .clipShape(Capsule())
+                            .padding(.top, isStereo ? 44 : 58)
+                        Spacer()
+                    }
                 }
                 .allowsHitTesting(false)
             }
@@ -155,6 +198,8 @@ struct VRPlayerView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            isSceneActive = (scenePhase == .active)
+            videoEngine.setBackendPreference(settingsStore.settings.backendPreference, reloadIfNeeded: false)
             configureRemoteControl()
             if startInVRMode {
                 enableVRMode(true)
@@ -169,13 +214,24 @@ struct VRPlayerView: View {
             hudHideWorkItem?.cancel()
             OrientationManager.setLandscapeLocked(false)
         }
+        .onChange(of: scenePhase) { phase in
+            handleScenePhaseChange(phase)
+        }
         .onChange(of: videoEngine.currentTime) { newTime in
             if !isSeeking && videoEngine.duration > 0 {
                 seekSliderValue = newTime
             }
         }
-        .onChange(of: videoEngine.isPlaying) { _ in
+        .onChange(of: videoEngine.isPlaying) { playing in
+            if !playing {
+                currentVideoFPS = 0
+            }
             updateNowPlaying()
+        }
+        .onChange(of: videoEngine.hasVideo) { hasVideo in
+            if !hasVideo {
+                currentVideoFPS = 0
+            }
         }
         .onChange(of: videoEngine.duration) { _ in
             updateNowPlaying()
@@ -188,6 +244,49 @@ struct VRPlayerView: View {
                 OrientationManager.setLandscapeLocked(locked)
             }
         }
+        .onChange(of: settingsStore.settings.backendPreference) { pref in
+            currentVideoFPS = 0
+            cacheResetID = UUID()
+            videoEngine.setBackendPreference(pref, reloadIfNeeded: true)
+            showToast("Bộ giải mã: \(pref.title)")
+        }
+    }
+
+    @ViewBuilder
+    private func stereoAwareOverlay<Content: View>(isStereo: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if isStereo {
+            GeometryReader { geo in
+                let eyeWidth = geo.size.width * 0.5
+                let ipdOffsetPx = CGFloat(settingsStore.settings.ipdShift) * eyeWidth * 0.5
+                HStack(spacing: 0) {
+                    content()
+                        .frame(width: eyeWidth, height: geo.size.height)
+                        .offset(x: ipdOffsetPx)
+                        .clipped()
+                    content()
+                        .frame(width: eyeWidth, height: geo.size.height)
+                        .offset(x: -ipdOffsetPx)
+                        .clipped()
+                }
+            }
+            .ignoresSafeArea()
+        } else {
+            content()
+        }
+    }
+
+    private var diagnosticSubtitle: String {
+        var parts: [String] = [videoEngine.activeBackendName]
+        if !videoEngine.videoCodecInfo.isEmpty {
+            parts.append(videoEngine.videoCodecInfo)
+        }
+        if videoEngine.videoResolution.width > 0 && videoEngine.videoResolution.height > 0 {
+            parts.append("\(Int(videoEngine.videoResolution.width))×\(Int(videoEngine.videoResolution.height))")
+        }
+        if currentVideoFPS > 0 {
+            parts.append("\(currentVideoFPS) fps")
+        }
+        return parts.joined(separator: " • ")
     }
 
     private var topHUDBar: some View {
@@ -209,65 +308,64 @@ struct VRPlayerView: View {
                 Text(videoEngine.hasVideo ? videoEngine.currentTitle : "Lưới cân chỉnh 360°")
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
-                    .foregroundColor(.white.opacity(0.9))
+                    .foregroundColor(.white.opacity(0.92))
                 if videoEngine.hasVideo {
-                    Text(currentVideoFPS > 0 ? "\(videoEngine.activeBackendName) • \(currentVideoFPS) fps" : videoEngine.activeBackendName)
-                        .font(.system(size: 9, weight: .semibold))
+                    Text(diagnosticSubtitle)
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
                         .foregroundColor(.cyan.opacity(0.9))
                 }
             }
+            .frame(minWidth: 72, alignment: .leading)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            HStack(spacing: 6) {
-                hudButton(title: settingsStore.settings.projection.shortBadge, icon: "view.3d") {
-                    cycleProjectionMode()
-                    scheduleHUDAutoHide()
-                }
-
-                hudToggleButton(
-                    title: "Kính VR",
-                    icon: "eyeglasses",
-                    active: isStereo
-                ) {
-                    enableVRMode(!isStereo)
-                    scheduleHUDAutoHide()
-                }
-
-                hudToggleButton(
-                    title: "Gyro",
-                    icon: "gyroscope",
-                    active: motionTracker.gyroEnabled
-                ) {
-                    motionTracker.setGyroEnabled(!motionTracker.gyroEnabled)
-                    showToast(motionTracker.gyroEnabled ? "Đã bật cảm biến Gyro" : "Đã tắt Gyro (vuốt tay để xoay)")
-                    scheduleHUDAutoHide()
-                }
-
-                hudButton(title: "Đặt lại", icon: "scope") {
-                    motionTracker.recenter(includePitch: false)
-                    showToast("Đã đặt lại hướng nhìn ngang")
-                    scheduleHUDAutoHide()
-                }
-
-                hudButton(title: "Nằm", icon: "bed.double.fill") {
-                    motionTracker.recenter(includePitch: true)
-                    showToast("Đã căn tâm 3D (tư thế nằm)")
-                    scheduleHUDAutoHide()
-                }
-
-                hudToggleButton(
-                    title: "Kính",
-                    icon: "slider.horizontal.3",
-                    active: showSettings
-                ) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showSettings.toggle()
-                    }
-                    if showSettings {
-                        hudHideWorkItem?.cancel()
-                    } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    hudToggleButton(
+                        title: isStereo ? "Kính VR" : "Xem thường",
+                        icon: isStereo ? "eyeglasses" : "rectangle",
+                        active: isStereo
+                    ) {
+                        enableVRMode(!isStereo)
                         scheduleHUDAutoHide()
+                    }
+
+                    hudToggleButton(
+                        title: "Gyro",
+                        icon: "gyroscope",
+                        active: motionTracker.gyroEnabled
+                    ) {
+                        motionTracker.setGyroEnabled(!motionTracker.gyroEnabled)
+                        showToast(motionTracker.gyroEnabled ? "Đã bật cảm biến Gyro" : "Đã tắt Gyro (vuốt tay để xoay)")
+                        scheduleHUDAutoHide()
+                    }
+
+                    hudButton(title: "Đặt lại", icon: "scope") {
+                        motionTracker.recenter(includePitch: false)
+                        showToast("Đã đặt lại hướng nhìn ngang")
+                        scheduleHUDAutoHide()
+                    }
+
+                    hudButton(title: "Nằm", icon: "bed.double.fill") {
+                        motionTracker.recenter(includePitch: true)
+                        showToast("Đã căn tâm 3D (tư thế nằm)")
+                        scheduleHUDAutoHide()
+                    }
+
+                    hudToggleButton(
+                        title: "Cài đặt",
+                        icon: "slider.horizontal.3",
+                        active: showSettings
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSettings.toggle()
+                        }
+                        if showSettings {
+                            hudHideWorkItem?.cancel()
+                        } else {
+                            scheduleHUDAutoHide()
+                        }
                     }
                 }
             }
@@ -278,112 +376,35 @@ struct VRPlayerView: View {
         .background(Color.black.opacity(0.45))
     }
 
-    private var bottomHUDBar: some View {
+    @ViewBuilder
+    private func bottomHUDBar(isCompact: Bool) -> some View {
         VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    videoEngine.togglePlayPause()
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: videoEngine.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.subheadline.bold())
-                        .frame(width: 34, height: 34)
-                        .background(Color.cyan.opacity(0.85))
-                        .foregroundColor(.white)
-                        .clipShape(Circle())
+            if isCompact {
+                HStack(spacing: 8) {
+                    seekSlider
+                    timeLabel
                 }
-
-                Button {
-                    videoEngine.skip(by: -10)
-                    updateNowPlaying()
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.subheadline)
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
+                HStack(spacing: 10) {
+                    playPauseButton
+                    skipBackButton
+                    skipForwardButton
+                    countdownButton
+                    Spacer(minLength: 4)
+                    rateButton
+                    loopButton
+                    muteButton
                 }
-
-                Button {
-                    videoEngine.skip(by: 10)
-                    updateNowPlaying()
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.subheadline)
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
-                }
-
-                Button {
-                    startFiveSecondCountdown()
-                } label: {
-                    Text("⏱ 5s")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .foregroundColor(.cyan)
-                }
-
-                Slider(
-                    value: $seekSliderValue,
-                    in: 0...max(1, videoEngine.duration),
-                    onEditingChanged: { editing in
-                        isSeeking = editing
-                        if !editing {
-                            videoEngine.seek(to: seekSliderValue)
-                            updateNowPlaying()
-                            scheduleHUDAutoHide()
-                        } else {
-                            hudHideWorkItem?.cancel()
-                        }
-                    }
-                )
-                .tint(.cyan)
-
-                Text("\(formatTime(isSeeking ? seekSliderValue : videoEngine.currentTime)) / \(formatTime(videoEngine.duration))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.9))
-
-                Button {
-                    videoEngine.cyclePlaybackRate()
-                    showToast(String(format: "Tốc độ: %.2gx", videoEngine.playbackRate))
-                    scheduleHUDAutoHide()
-                } label: {
-                    Text(String(format: "%.2gx", videoEngine.playbackRate))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .foregroundColor(.white)
-                }
-
-                Button {
-                    videoEngine.isLooping.toggle()
-                    showToast(videoEngine.isLooping ? "Lặp lại: Bật" : "Lặp lại: Tắt")
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: "repeat")
-                        .font(.caption.bold())
-                        .padding(7)
-                        .background(videoEngine.isLooping ? Color.cyan.opacity(0.28) : Color.white.opacity(0.12))
-                        .clipShape(Circle())
-                        .foregroundColor(videoEngine.isLooping ? .cyan : .white)
-                }
-
-                Button {
-                    videoEngine.isMuted.toggle()
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: videoEngine.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.caption.bold())
-                        .padding(7)
-                        .background(videoEngine.isMuted ? Color.red.opacity(0.3) : Color.white.opacity(0.12))
-                        .clipShape(Circle())
-                        .foregroundColor(.white)
+            } else {
+                HStack(spacing: 8) {
+                    playPauseButton
+                    skipBackButton
+                    skipForwardButton
+                    countdownButton
+                    seekSlider
+                    timeLabel
+                    rateButton
+                    loopButton
+                    muteButton
                 }
             }
         }
@@ -391,6 +412,130 @@ struct VRPlayerView: View {
         .padding(.vertical, 8)
         .background(.ultraThinMaterial)
         .background(Color.black.opacity(0.45))
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            videoEngine.togglePlayPause()
+            scheduleHUDAutoHide()
+        } label: {
+            Image(systemName: videoEngine.isPlaying ? "pause.fill" : "play.fill")
+                .font(.subheadline.bold())
+                .frame(width: 34, height: 34)
+                .background(Color.cyan.opacity(0.85))
+                .foregroundColor(.white)
+                .clipShape(Circle())
+        }
+    }
+
+    private var skipBackButton: some View {
+        Button {
+            videoEngine.skip(by: -10)
+            updateNowPlaying()
+            scheduleHUDAutoHide()
+        } label: {
+            Image(systemName: "gobackward.10")
+                .font(.subheadline)
+                .foregroundColor(.white)
+                .frame(width: 30, height: 30)
+        }
+    }
+
+    private var skipForwardButton: some View {
+        Button {
+            videoEngine.skip(by: 10)
+            updateNowPlaying()
+            scheduleHUDAutoHide()
+        } label: {
+            Image(systemName: "goforward.10")
+                .font(.subheadline)
+                .foregroundColor(.white)
+                .frame(width: 30, height: 30)
+        }
+    }
+
+    private var countdownButton: some View {
+        Button {
+            startFiveSecondCountdown()
+        } label: {
+            Text("⏱ 5s")
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .foregroundColor(.cyan)
+        }
+    }
+
+    private var seekSlider: some View {
+        Slider(
+            value: $seekSliderValue,
+            in: 0...max(1, videoEngine.duration),
+            onEditingChanged: { editing in
+                isSeeking = editing
+                if !editing {
+                    videoEngine.seek(to: seekSliderValue)
+                    updateNowPlaying()
+                    scheduleHUDAutoHide()
+                } else {
+                    hudHideWorkItem?.cancel()
+                }
+            }
+        )
+        .tint(.cyan)
+    }
+
+    private var timeLabel: some View {
+        Text("\(formatTime(isSeeking ? seekSliderValue : videoEngine.currentTime)) / \(formatTime(videoEngine.duration))")
+            .font(.caption2.monospacedDigit())
+            .foregroundColor(.white.opacity(0.9))
+            .fixedSize()
+    }
+
+    private var rateButton: some View {
+        Button {
+            videoEngine.cyclePlaybackRate()
+            showToast(String(format: "Tốc độ: %.2gx", videoEngine.playbackRate))
+            scheduleHUDAutoHide()
+        } label: {
+            Text(String(format: "%.2gx", videoEngine.playbackRate))
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .foregroundColor(.white)
+        }
+    }
+
+    private var loopButton: some View {
+        Button {
+            videoEngine.isLooping.toggle()
+            showToast(videoEngine.isLooping ? "Lặp lại: Bật" : "Lặp lại: Tắt")
+            scheduleHUDAutoHide()
+        } label: {
+            Image(systemName: "repeat")
+                .font(.caption.bold())
+                .padding(7)
+                .background(videoEngine.isLooping ? Color.cyan.opacity(0.28) : Color.white.opacity(0.12))
+                .clipShape(Circle())
+                .foregroundColor(videoEngine.isLooping ? .cyan : .white)
+        }
+    }
+
+    private var muteButton: some View {
+        Button {
+            videoEngine.isMuted.toggle()
+            scheduleHUDAutoHide()
+        } label: {
+            Image(systemName: videoEngine.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.caption.bold())
+                .padding(7)
+                .background(videoEngine.isMuted ? Color.red.opacity(0.3) : Color.white.opacity(0.12))
+                .clipShape(Circle())
+                .foregroundColor(.white)
+        }
     }
 
     private var countdownOverlay: some View {
@@ -437,7 +582,7 @@ struct VRPlayerView: View {
                 .clipShape(Capsule())
         }
         .padding(22)
-        .frame(maxWidth: 400)
+        .frame(maxWidth: isStereo ? 260 : 400)
         .background(Color.black.opacity(0.88))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.red.opacity(0.6), lineWidth: 1))
@@ -450,6 +595,7 @@ struct VRPlayerView: View {
                 Text(title)
             }
             .font(.caption.weight(.semibold))
+            .fixedSize()
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(Color.white.opacity(0.14))
@@ -465,6 +611,7 @@ struct VRPlayerView: View {
                 Text(title)
             }
             .font(.caption.weight(.semibold))
+            .fixedSize()
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(active ? Color.cyan.opacity(0.28) : Color.white.opacity(0.14))
@@ -477,17 +624,49 @@ struct VRPlayerView: View {
         }
     }
 
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            isSceneActive = true
+            if wasGyroEnabledBeforeBackground || isStereo {
+                motionTracker.startGyro()
+                wasGyroEnabledBeforeBackground = false
+            }
+        case .inactive, .background:
+            cancelCountdown()
+            if isSceneActive {
+                isSceneActive = false
+                wasGyroEnabledBeforeBackground = motionTracker.gyroEnabled
+                if let item = activeHistoryItem, videoEngine.hasVideo {
+                    historyStore.updateProgress(
+                        id: item.id,
+                        position: videoEngine.currentTime,
+                        duration: videoEngine.duration,
+                        projection: settingsStore.settings.projection
+                    )
+                }
+                if videoEngine.isPlaying {
+                    videoEngine.pause()
+                }
+                motionTracker.stopGyro()
+            }
+        @unknown default:
+            break
+        }
+    }
+
     private func enableVRMode(_ enable: Bool) {
         isStereo = enable
+        isGazeMenuVisible = false
         if enable {
             motionTracker.startGyro()
             if settingsStore.settings.lockLandscapeInVR {
                 OrientationManager.setLandscapeLocked(true)
             }
-            showToast("Chế độ Kính VR: Đã bật")
+            showToast("Kính VR: Nhấn mép trên-giữa mở menu • Chạm nửa dưới mở HUD")
         } else {
             OrientationManager.setLandscapeLocked(false)
-            showToast("Chế độ Kính VR: Đã tắt")
+            showToast("Chế độ Xem thường: Đã bật")
         }
     }
 
@@ -505,6 +684,7 @@ struct VRPlayerView: View {
                 motionTracker.recenter()
                 showHUD = false
                 showSettings = false
+                isGazeMenuVisible = false
                 videoEngine.play()
             } else {
                 countdownRemaining -= 1
@@ -518,10 +698,27 @@ struct VRPlayerView: View {
         countdownRemaining = 0
     }
 
+    private func handleSingleTap(location: CGPoint, in size: CGSize) {
+        if isStereo && settingsStore.settings.gazeEnabled && VRMetalView.isHeadsetButtonTap(location: location, in: size) {
+            // Chinese VR headset top-center mechanical plunger toggles centered Gaze bar on/off.
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showHUD = false
+                showSettings = false
+                isGazeMenuVisible.toggle()
+            }
+            hudHideWorkItem?.cancel()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        toggleHUD()
+    }
+
     private func toggleHUD() {
         withAnimation(.easeInOut(duration: 0.2)) {
             showHUD.toggle()
-            if !showHUD {
+            if showHUD {
+                isGazeMenuVisible = false
+            } else {
                 showSettings = false
             }
         }
@@ -593,29 +790,25 @@ struct VRPlayerView: View {
         switch action {
         case .skipBack:
             videoEngine.skip(by: -10)
+            updateNowPlaying()
             showToast("Tua lùi 10s")
         case .playPause:
             videoEngine.togglePlayPause()
+            updateNowPlaying()
             showToast(videoEngine.isPlaying ? "Đang phát" : "Tạm dừng")
         case .skipForward:
             videoEngine.skip(by: 10)
+            updateNowPlaying()
             showToast("Tua tới 10s")
-        case .recenter:
-            motionTracker.recenter(includePitch: true)
-            showToast("Đã đặt lại tâm 3D")
-        case .cycleProjection:
-            cycleProjectionMode()
-        case .exitLibrary:
-            onClose()
-        }
-    }
-
-    private func cycleProjectionMode() {
-        let all = VRProjectionMode.allCases
-        if let idx = all.firstIndex(of: settingsStore.settings.projection) {
-            let next = all[(idx + 1) % all.count]
-            settingsStore.settings.projection = next
-            showToast("Chiếu: \(next.shortBadge)")
+        case .volumeDown:
+            let newVol = volumeController.adjustVolume(by: -0.15)
+            showToast("Âm lượng: \(Int(round(newVol * 100)))%")
+        case .volumeUp:
+            if videoEngine.isMuted {
+                videoEngine.isMuted = false
+            }
+            let newVol = volumeController.adjustVolume(by: 0.15)
+            showToast("Âm lượng: \(Int(round(newVol * 100)))%")
         }
     }
 

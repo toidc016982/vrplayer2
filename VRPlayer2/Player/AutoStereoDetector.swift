@@ -12,21 +12,29 @@ enum AutoStereoDetector {
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let isPlanarY = (
+        let isPlanarY8 = (
             fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
             fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
             fmt == kCVPixelFormatType_420YpCbCr8Planar ||
             fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange
+        )
+        let isPlanarY10 = (
+            fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         )
 
         let rawBase: UnsafeMutableRawPointer?
         let bytesPerRow: Int
         let bytesPerPixel: Int
 
-        if isPlanarY {
+        if isPlanarY8 {
             rawBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
             bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
             bytesPerPixel = 1
+        } else if isPlanarY10 {
+            rawBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+            bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            bytesPerPixel = 2
         } else if fmt == kCVPixelFormatType_32BGRA {
             rawBase = CVPixelBufferGetBaseAddress(pixelBuffer)
             bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
@@ -44,6 +52,11 @@ enum AutoStereoDetector {
             let p = basePtr.advanced(by: cy * bytesPerRow + cx * bytesPerPixel)
             if bytesPerPixel == 1 {
                 return Double(p[0])
+            }
+            if bytesPerPixel == 2 {
+                // P010 little-endian 16-bit container -> shift down to 8-bit luma scale.
+                let u16 = UInt16(p[0]) | (UInt16(p[1]) << 8)
+                return Double(u16 >> 8)
             }
             // BGRA -> Rec.709 luma
             let b = Double(p[0])

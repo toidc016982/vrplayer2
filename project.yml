@@ -52,17 +52,24 @@ targets:
         LSRequiresIPhoneOS: true
         NSMotionUsageDescription: "VRPlayer2 sử dụng cảm biến con quay hồi chuyển để xoay góc nhìn video VR 360° theo chuyển động đầu của bạn."
         NSPhotoLibraryUsageDescription: "VRPlayer2 cần truy cập thư viện Ảnh để chọn và phát video VR 360° trên thiết bị."
+        NSLocalNetworkUsageDescription: "VRPlayer2 cần quyền truy cập mạng nội bộ (LAN) để phát video VR từ máy chủ HTTP trên cùng mạng Wi-Fi."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: true
+        CADisableMinimumFrameDurationOnPhone: true
         UILaunchScreen:
           UIColorName: ""
           UIImageName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CFBundleDocumentTypes:
