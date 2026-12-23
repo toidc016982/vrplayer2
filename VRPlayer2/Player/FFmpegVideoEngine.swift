@@ -72,7 +72,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     @Published var isLooping: Bool = true {
         didSet {
             stateLock.lock()
-            _isLooping = isLooping
+            _isLoopingInternal = isLooping
             stateLock.unlock()
         }
     }
@@ -80,7 +80,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         didSet {
             let muted = isMuted
             stateLock.lock()
-            _isMuted = muted
+            _isMutedInternal = muted
             stateLock.unlock()
             audioControlLock.lock()
             audioEngine.mainMixerNode.outputVolume = muted ? 0 : 1
@@ -91,7 +91,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         didSet {
             let clamped = max(0.25, playbackRate)
             stateLock.lock()
-            _playbackRate = clamped
+            _playbackRateInternal = clamped
             _hasSyncAnchor = false
             stateLock.unlock()
             audioControlLock.lock()
@@ -122,9 +122,9 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
     private var _hasSyncAnchor: Bool = false
     private var _syncBasePTS: Double = 0
     private var _syncBaseHostTime: CFAbsoluteTime = 0
-    private var _isLooping: Bool = true
-    private var _isMuted: Bool = false
-    private var _playbackRate: Float = 1.0
+    private var _isLoopingInternal: Bool = true
+    private var _isMutedInternal: Bool = false
+    private var _playbackRateInternal: Float = 1.0
     private var _activeInterruptToken: FFmpegInterruptToken?
     private var _audioGeneration: Int = 0
     private var _audioBasePTS: Double = 0
@@ -232,8 +232,8 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             try? audioEngine.start()
         }
         stateLock.lock()
-        let muted = _isMuted
-        let rate = max(0.25, _playbackRate)
+        let muted = _isMutedInternal
+        let rate = max(0.25, _playbackRateInternal)
         stateLock.unlock()
         audioEngine.mainMixerNode.outputVolume = muted ? 0 : 1
         timePitchNode.rate = rate
@@ -402,9 +402,9 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
         _durationInternal = 0
         _currentTimeInternal = startPosition > 1 ? startPosition : 0
         _lastPublishedPTS = -1
-        _isLooping = isLooping
-        _isMuted = isMuted
-        _playbackRate = max(0.25, playbackRate)
+        _isLoopingInternal = isLooping
+        _isMutedInternal = isMuted
+        _playbackRateInternal = max(0.25, playbackRate)
         stateLock.unlock()
 
         let title = url.lastPathComponent
@@ -560,7 +560,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
 
         stateLock.lock()
         let paused = _isPaused
-        let rate = Double(max(0.25, _playbackRate))
+        let rate = Double(max(0.25, _playbackRateInternal))
         let hasAnchor = _hasSyncAnchor
         let basePTS = _syncBasePTS
         let baseHost = _syncBaseHostTime
@@ -948,7 +948,7 @@ final class FFmpegVideoEngine: NSObject, ObservableObject, VRVideoEngineProtocol
             let seekTarget = _pendingSeekSeconds
             if seekTarget != nil { _pendingSeekSeconds = nil }
             let paused = _isPaused
-            let looping = _isLooping
+            let looping = _isLoopingInternal
             var audioGen = _audioGeneration
             stateLock.unlock()
 
